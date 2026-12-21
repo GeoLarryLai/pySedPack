@@ -1050,11 +1050,9 @@ def run_timeline(
                             grain_tops.append(float(np.max(pv_arr[poffs_arr[i]:poffs_arr[i + 1], ax_v]) + 0.12 * pr_arr[i]))
             if grain_tops:
                 tops_arr = np.asarray(grain_tops, dtype=np.float64)
-                p75 = float(np.percentile(tops_arr, 75.0))
-                settled_tops = tops_arr[tops_arr <= max(1.65 * p75, p75 + 2.0)]
-                if settled_tops.size == 0:
-                    settled_tops = tops_arr
-                z_top = float(np.percentile(settled_tops, 95.0))
+                # Place platen just above the highest grain so no grain starts
+                # deeply embedded in the rigid half-space at full elastic modulus.
+                z_top = min(vert_dim, float(np.max(tops_arr)) + 0.05)
             else:
                 z_top = vert_dim
 

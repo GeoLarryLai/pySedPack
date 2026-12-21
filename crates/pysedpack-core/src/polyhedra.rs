@@ -282,42 +282,80 @@ fn plane<R: Real>(v: &[Vert<R>], f: &[usize; 3], c: V<R>, tol: R) -> Option<(V<R
     Some((n, dot(n, a)))
 }
 
+#[derive(Clone, Copy)]
+struct EpaFace<R: Real> {
+    idx: [usize; 3],
+    n: V<R>,
+    dist: R,
+}
+
 fn epa<R: Real>(
-    a: &SpheroPolyhedron<R>, b: &SpheroPolyhedron<R>, mut verts: Vec<Vert<R>>, tol: R,
+    a: &SpheroPolyhedron<R>, b: &SpheroPolyhedron<R>, init: &[Vert<R>], tol: R,
 ) -> Option<(V<R>, R, V<R>, V<R>)> {
     let (o, z) = (R::ONE, R::ZERO);
     let axes = [[o, z, z], [z, o, z], [z, z, o]];
+    let mut verts: Vec<Vert<R>> = Vec::with_capacity(32);
+    verts.extend_from_slice(init);
     while verts.len() < 4 {
-        let mut dirs: Vec<V<R>> = Vec::with_capacity(6);
+        let mut dirs: [V<R>; 6] = [[z; 3]; 6];
+        let mut n_dirs = 0usize;
         let e1 = verts.get(1).map(|v| sub(v.w, verts[0].w));
         match (verts.len(), e1) {
-            (3, Some(e1)) => dirs.push(cross(e1, sub(verts[2].w, verts[0].w))),
-            (2, Some(e1)) => dirs.extend(axes.iter().map(|&ax| cross(e1, ax))),
+            (3, Some(e1)) => {
+                dirs[n_dirs] = cross(e1, sub(verts[2].w, verts[0].w));
+                n_dirs += 1;
+            }
+            (2, Some(e1)) => {
+                for &ax in &axes {
+                    dirs[n_dirs] = cross(e1, ax);
+                    n_dirs += 1;
+                }
+            }
             _ => {}
         }
-        dirs.extend(axes);
-        let found = dirs.iter().flat_map(|&d| [d, neg(d)]).map(|d| support(a, b, d))
-            .find(|w| adds_rank(&verts, w.w, tol))?;
-        verts.push(found);
+        for &ax in &axes {
+            if n_dirs < dirs.len() {
+                dirs[n_dirs] = ax;
+                n_dirs += 1;
+            }
+        }
+        let mut found = None;
+        'search: for &d in &dirs[..n_dirs] {
+            for cand_d in [d, neg(d)] {
+                let w = support(a, b, cand_d);
+                if adds_rank(&verts, w.w, tol) {
+                    found = Some(w);
+                    break 'search;
+                }
+            }
+        }
+        verts.push(found?);
     }
     let quarter = o / (o + o + o + o);
     let c = scale(verts.iter().fold([z; 3], |acc, v| add(acc, v.w)), quarter);
-    let mut faces: Vec<[usize; 3]> = vec![[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]];
+    let mut faces: Vec<EpaFace<R>> = Vec::with_capacity(64);
+    for f in [[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]] {
+        if let Some((n, dist)) = plane(&verts, &f, c, tol) {
+            faces.push(EpaFace { idx: f, n, dist });
+        }
+    }
+    let mut edges: Vec<(usize, usize)> = Vec::with_capacity(32);
     let mut best = None;
     for _ in 0..MAX_ITERS {
-        let (fi, n, dist) = faces.iter().enumerate()
-            .filter_map(|(i, f)| plane(&verts, f, c, tol).map(|(n, d)| (i, n, d)))
-            .min_by(|x, y| x.2.partial_cmp(&y.2).unwrap_or(Ordering::Equal))?;
-        best = Some((faces[fi], n, dist));
+        let best_face = *faces.iter()
+            .min_by(|x, y| x.dist.partial_cmp(&y.dist).unwrap_or(Ordering::Equal))?;
+        let (n, dist) = (best_face.n, best_face.dist);
+        best = Some((best_face.idx, n, dist));
         let w = support(a, b, n);
         if dot(w.w, n) - dist <= tol * (o + dist.abs()) { break; }
         let wi = verts.len();
         verts.push(w);
-        let mut edges: Vec<(usize, usize)> = Vec::new();
+        edges.clear();
         faces.retain(|f| {
-            let visible = plane(&verts, f, c, tol).map_or(true, |(n, d)| dot(n, w.w) - d > tol);
+            let visible = dot(f.n, w.w) - f.dist > tol;
             if visible {
-                for (p, q) in [(f[0], f[1]), (f[1], f[2]), (f[2], f[0])] {
+                let idx = f.idx;
+                for (p, q) in [(idx[0], idx[1]), (idx[1], idx[2]), (idx[2], idx[0])] {
                     let e = (p.min(q), p.max(q));
                     match edges.iter().position(|&x| x == e) {
                         Some(k) => { edges.swap_remove(k); }
@@ -327,7 +365,13 @@ fn epa<R: Real>(
             }
             !visible
         });
-        faces.extend(edges.into_iter().map(|(p, q)| [p, q, wi]));
+        for &(p, q) in &edges {
+            let f = [p, q, wi];
+            if let Some((fn_, fd)) = plane(&verts, &f, c, tol) {
+                faces.push(EpaFace { idx: f, n: fn_, dist: fd });
+            }
+        }
+        if faces.is_empty() { break; }
     }
     let (f, n, dist) = best?;
     let (va, vb, vc) = (verts[f[0]].w, verts[f[1]].w, verts[f[2]].w);
@@ -353,34 +397,47 @@ fn fallback<R: Real>(a: &SpheroPolyhedron<R>, b: &SpheroPolyhedron<R>, tol: R) -
 
 pub fn detect_poly_contact<R: Real>(a: &SpheroPolyhedron<R>, b: &SpheroPolyhedron<R>) -> Option<PolyContact<R>> {
     let dc = sub(a.pos, b.pos);
-    if dot(dc, dc).sqrt() >= a.bounding_radius + b.bounding_radius { return None; }
+    let dc2 = dot(dc, dc);
+    let r_sum = a.bounding_radius + b.bounding_radius;
+    if !(dc2 < r_sum * r_sum) { return None; }
     let (ra, rb) = (a.rounding_radius, b.rounding_radius);
     let tol = R::EPSILON.sqrt();
+    let tol2 = tol * tol;
 
-    let mut simplex: Vec<Vert<R>> = Vec::with_capacity(4);
+    let zero_v = Vert { w: [R::ZERO; 3], pa: [R::ZERO; 3], pb: [R::ZERO; 3] };
+    let mut simplex = [zero_v; 4];
+    let mut s_len = 0usize;
     let mut lam = [R::ZERO; 4];
-    let mut v = if dot(dc, dc) > tol * tol { dc } else { [R::ONE, R::ZERO, R::ZERO] };
+    let mut v = if dc2 > tol2 { dc } else { [R::ONE, R::ZERO, R::ZERO] };
     let mut overlap = false;
     for _ in 0..MAX_ITERS {
         let w = support(a, b, neg(v));
         let vv = dot(v, v);
-        if !simplex.is_empty() && vv - dot(v, w.w) <= tol * vv { break; }
-        if simplex.iter().any(|s| { let e = sub(s.w, w.w); dot(e, e) <= tol * tol }) { break; }
-        simplex.push(w);
-        let Some((p, l, mask)) = closest_on_simplex(&simplex) else { break };
-        let (mut ns, mut nl) = (Vec::with_capacity(4), [R::ZERO; 4]);
-        for (i, s) in simplex.iter().enumerate() {
-            if (mask >> i) & 1 == 1 { nl[ns.len()] = l[i]; ns.push(*s); }
+        if s_len > 0 && vv - dot(v, w.w) <= tol * vv { break; }
+        if simplex[..s_len].iter().any(|s| { let e = sub(s.w, w.w); dot(e, e) <= tol2 }) { break; }
+        simplex[s_len] = w;
+        s_len += 1;
+        let Some((p, l, mask)) = closest_on_simplex(&simplex[..s_len]) else { break };
+        let mut ns = [zero_v; 4];
+        let mut nl = [R::ZERO; 4];
+        let mut ns_len = 0usize;
+        for i in 0..s_len {
+            if (mask >> i) & 1 == 1 {
+                nl[ns_len] = l[i];
+                ns[ns_len] = simplex[i];
+                ns_len += 1;
+            }
         }
         simplex = ns;
+        s_len = ns_len;
         lam = nl;
         v = p;
-        if dot(v, v) <= tol * tol || simplex.len() == 4 { overlap = true; break; }
+        if dot(v, v) <= tol2 || s_len == 4 { overlap = true; break; }
     }
 
     if !overlap {
-        let pa = weighted(&simplex, &lam, |s| s.pa);
-        let pb = weighted(&simplex, &lam, |s| s.pb);
+        let pa = weighted(&simplex[..s_len], &lam[..s_len], |s| s.pa);
+        let pb = weighted(&simplex[..s_len], &lam[..s_len], |s| s.pb);
         let diff = sub(pa, pb);
         let d = dot(diff, diff).sqrt();
         if d > tol {
@@ -390,7 +447,7 @@ pub fn detect_poly_contact<R: Real>(a: &SpheroPolyhedron<R>, b: &SpheroPolyhedro
         }
     }
 
-    let (n, depth, pa, pb) = epa(a, b, simplex, tol).unwrap_or_else(|| fallback(a, b, tol));
+    let (n, depth, pa, pb) = epa(a, b, &simplex[..s_len], tol).unwrap_or_else(|| fallback(a, b, tol));
     Some(PolyContact { normal: n, overlap: depth + ra + rb, point: mid_point(pa, pb, n, ra, rb) })
 }
 }
@@ -1767,37 +1824,58 @@ impl<R: Real> PolyhedronSystem<R> {
             }
         }
 
-        // 4. Pairwise GJK/EPA contacts
+        // 4. Pairwise GJK/EPA contacts (L1-resident bounding-sphere broadphase, zero-clone fast path)
         let n_bodies = self.bodies.len();
-        let mut active_pairs = std::collections::HashSet::new();
+        let periodic_box = match *container {
+            ContainerShape::Box { width, depth, lateral: BoundaryMode::Periodic, .. } => Some((width, depth)),
+            _ => None,
+        };
+        let bounds: Vec<([R; 3], R, bool)> = self.bodies
+            .iter()
+            .map(|b| (b.pos, b.bounding_radius, b.active))
+            .collect();
+        let mut active_pairs = std::collections::HashSet::with_capacity(self.pair_history.len());
         for i in 0..n_bodies {
-            if !self.bodies[i].active {
+            let (pi, ri_b, act_i) = bounds[i];
+            if !act_i {
                 continue;
             }
             for j in (i + 1)..n_bodies {
-                if !self.bodies[j].active {
+                let (pj_raw, rj_b, act_j) = bounds[j];
+                if !act_j {
                     continue;
                 }
                 // Minimum-image shift for periodic lateral boundaries.
                 let mut shift = [R::ZERO; 3];
-                if let ContainerShape::Box { width, depth, lateral: BoundaryMode::Periodic, .. } = *container {
-                    let wrap = |d: R, l: R| -> R {
-                        if l > R::ZERO {
-                            R::ZERO - l * R::from_f64((d / l).to_f64().round())
-                        } else {
-                            R::ZERO
-                        }
-                    };
-                    shift[0] = wrap(self.bodies[j].pos[0] - self.bodies[i].pos[0], width);
-                    if !z_locked_2d {
-                        shift[1] = wrap(self.bodies[j].pos[1] - self.bodies[i].pos[1], depth);
+                let mut shifted = false;
+                if let Some((width, depth)) = periodic_box {
+                    if width > R::ZERO {
+                        let s0 = R::ZERO - width * R::from_f64(((pj_raw[0] - pi[0]) / width).to_f64().round());
+                        if s0 != R::ZERO { shift[0] = s0; shifted = true; }
+                    }
+                    if !z_locked_2d && depth > R::ZERO {
+                        let s1 = R::ZERO - depth * R::from_f64(((pj_raw[1] - pi[1]) / depth).to_f64().round());
+                        if s1 != R::ZERO { shift[1] = s1; shifted = true; }
                     }
                 }
-                let mut bj = self.bodies[j].clone();
-                bj.pos = v_add(bj.pos, shift);
-                let contact = match detect_poly_contact(&self.bodies[i], &bj) {
-                    Some(c) if c.overlap > R::ZERO => c,
-                    _ => continue,
+                let pj = if shifted { v_add(pj_raw, shift) } else { pj_raw };
+                let dx = v_sub(pi, pj);
+                let r_sum = ri_b + rj_b;
+                if !(v_dot(dx, dx) < r_sum * r_sum) {
+                    continue;
+                }
+                let contact = if shifted {
+                    let mut bj = self.bodies[j].clone();
+                    bj.pos = pj;
+                    match detect_poly_contact(&self.bodies[i], &bj) {
+                        Some(c) if c.overlap > R::ZERO => c,
+                        _ => continue,
+                    }
+                } else {
+                    match detect_poly_contact(&self.bodies[i], &self.bodies[j]) {
+                        Some(c) if c.overlap > R::ZERO => c,
+                        _ => continue,
+                    }
                 };
                 active_pairs.insert((i, j));
 
@@ -1820,7 +1898,7 @@ impl<R: Real> PolyhedronSystem<R> {
                 let m_eff = R::ONE / inv_m_sum;
 
                 let arm_i = v_sub(contact.point, self.bodies[i].pos);
-                let arm_j = v_sub(contact.point, bj.pos);
+                let arm_j = v_sub(contact.point, pj);
                 let vi_c = v_add(self.bodies[i].vel, v_cross(self.bodies[i].omega, arm_i));
                 let vj_c = v_add(self.bodies[j].vel, v_cross(self.bodies[j].omega, arm_j));
                 let v_rel = v_sub(vi_c, vj_c);
@@ -1879,7 +1957,7 @@ impl<R: Real> PolyhedronSystem<R> {
 
                 // Love-Weber contribution: force on i, branch from i to the minimum-image j.
                 {
-                    let branch = v_sub(bj.pos, self.bodies[i].pos);
+                    let branch = v_sub(pj, pi);
                     Self::add_virial(&mut self.contact_virial, f_i, branch);
                 }
                 self.bodies[i].force = v_add(self.bodies[i].force, f_i);
