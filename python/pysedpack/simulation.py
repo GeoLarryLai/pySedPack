@@ -14,6 +14,7 @@ from .clumps import build_clump_template, make_ductile_lithic_clump
 from .poroperm import areal_void_fraction_2d, estimate_poroperm
 from .snapshot import SedpackReader, SedpackWriter, StaticHeader
 from .specs import (
+    effective_yield_mpa,
     CompactionSchedule,
     Container,
     DepositConfig,
@@ -93,6 +94,8 @@ class SimulationRun:
     polyhedra: Optional[dict[str, Any]] = None
     grain_names: tuple[str, ...] = ()
     frames: list[dict[str, Any]] = field(default_factory=list)
+    bent_plates: Optional[dict[str, Any]] = None
+    deformation_metrics: Optional[dict[str, float]] = None
 
     def polyhedra_geometry(self) -> Optional[dict[str, Any]]:
         """Final world-space true-polyhedron geometry (metres), or None if no polyhedra."""
@@ -288,14 +291,20 @@ class Simulation:
                 g.restitution,
                 units.to_dim_density(g.density_kg_m3),
             )
-            if g.ductile_mode in ("contact", "bonded") and g.yield_mpa is not None and g.yield_mpa > 0.0:
-                eng.set_material_plastic(idx, self._dim_stress_mpa(units, g.yield_mpa, soften_settling), 0.5)
+            if g.ductile_mode in ("contact", "bonded") or g.deform_bend or g.deform_flatten:
+                y_mpa = g.yield_mpa if (g.yield_mpa is not None and g.yield_mpa > 0.0) else 10.0
+                y_eff = effective_yield_mpa(y_mpa, self.fluid.temperature_c)
+                # Bend-only uses a stiffer contact limit (3x yield) so bending hinges dominate;
+                # Flatten or Both ON uses full contact plasticity (and 0.6x for Both ON combined softening)
+                # Both ON uses the same contact plasticity as Bend-only; the softer 0.85x/0.55
+                # setting made Both ON diverge to NaN at compaction start (and run ~100x slower).
+                eng.set_material_plastic(idx, self._dim_stress_mpa(units, y_eff, soften_settling), 0.5)
 
         if self.fluid.enabled:
             vx, vy, vz = self.fluid.velocity_m_s
             v_dim = (units.to_dim_vel_m_s(vx), units.to_dim_vel_m_s(vy), units.to_dim_vel_m_s(vz))
             rho_dim = units.to_dim_density(self.fluid.density_kg_m3)
-            mu_dim = units.to_dim_viscosity(self.fluid.viscosity_pa_s)
+            mu_dim = units.to_dim_viscosity(self.fluid.effective_viscosity_pa_s)
             if self.fluid.flow == "still":
                 eng.set_fluid(
                     True,

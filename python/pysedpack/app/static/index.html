@@ -68,8 +68,11 @@
               <th>d50 (&mu;m)</th>
               <th>Sort (&phi;)</th>
               <th>Shape</th>
+              <th>Habit</th>
               <th>Ductile <button type="button" class="qbtn" data-help="ductile">?</button></th>
               <th>Yield (MPa)</th>
+              <th title="Hinged plastic bending for platy grains (continuous bent sheet)">Bend</th>
+              <th title="Contact-imprinted vertex flattening into adjacent pores">Flatten</th>
               <th></th>
             </tr>
           </thead>
@@ -168,15 +171,15 @@
         <div class="pb-readout" id="pbReadout">0.000 s</div>
       </div>
 
-      <!-- Bottom synced mini 2D slice + live time-series curves -->
-      <div class="vis-bottom-strip">
-        <div class="mini-panel">
+      <!-- Optional bottom synced 2D slice + live monitoring curves (hidden in default 3D-only mode) -->
+      <div class="vis-bottom-strip" id="visBottomStrip" hidden>
+        <div class="mini-panel" id="miniSlicePanel">
           <div class="mini-head"><span>Live 2D Thin Section</span><span id="miniSliceLabel" class="mute">y = 50%</span></div>
-          <div class="mini-canvas-wrap"><canvas id="visMiniSlice" width="360" height="220"></canvas></div>
+          <div class="mini-canvas-wrap"><canvas id="visMiniSlice" width="360" height="240"></canvas></div>
         </div>
-        <div class="mini-panel grow">
-          <div class="mini-head"><span>Live Monitoring Curves (Porosity &middot; Stress &middot; Bed Height)</span><span id="miniCurveLabel" class="mute"></span></div>
-          <div class="mini-canvas-wrap"><canvas id="visMiniCurves" width="720" height="220"></canvas></div>
+        <div class="mini-panel grow" id="miniCurvesPanel">
+          <div class="mini-head"><span>Live Monitoring Curves</span><span id="miniCurveLabel" class="mute"></span></div>
+          <div class="mini-canvas-wrap"><canvas id="visMiniCurves" width="720" height="240"></canvas></div>
         </div>
       </div>
     </div>

@@ -167,10 +167,13 @@ def test_fastapi_app_end_to_end(tmp_path):
     raw = bin_res.content
     magic, ver, n_p, n_f, stride = struct.unpack_from("<4sIIII", raw, 0)
     assert magic == b"SEDP"
-    assert ver == 1
+    assert ver == 2
     assert n_p == meta["n_particles"]
     assert n_f == meta["n_frames"]
-    assert stride == 5
+    assert stride == 9
+    assert meta["poly_meshes"] is not None
+    n_bent = (meta.get("deform") or {}).get("bent", {}).get("n_plates", 0)
+    assert len(meta["poly_meshes"]["meshes"]) + n_bent == 36
     pad = (4 - ((n_p * 2) % 4)) % 4
     expected_len = 20 + n_p * 4 + n_p * 2 + pad + n_f * n_p * stride * 4
     assert len(raw) == expected_len
@@ -235,29 +238,65 @@ def test_tab3_track_toggle_and_drag_persistence(tmp_path):
     assert r["state"]["config"]["timeline"]["flow"]["t_start"] == pytest.approx(0.02)
 
 
-def test_mica_flowing_preset_grain_count_and_settling(tmp_path):
-    """Mica Flowing spawns ~180-240 quartz+mica grains that settle cleanly toward the bed."""
-    from pysedpack.app.presets import get_preset
+def test_presets_defaults_and_real_physics_continuous_settling(tmp_path):
+    """All 3 presets default to random + continuous + irregular polyhedra (~320 grains),
+    and run_timeline advances honest physics time with 100% continuous entry and real bed settling."""
+    from pysedpack.app.presets import get_preset, PRESETS
     from pysedpack.app.state import AppState
 
-    p = get_preset("mica_flowing")
-    assert 180 <= p["setup"]["n_grains"] <= 240
+    for pid in ("mature_quartz", "mica_still", "mica_flowing"):
+        p = get_preset(pid)
+        assert p["setup"]["n_grains"] >= 300
+        assert p["timeline"]["settling"]["enabled"] is True
+        assert p["timeline"]["settling"]["distribution_mode"] == "random"
+        assert p["timeline"]["settling"]["release_mode"] == "continuous"
+        assert all(g["shape"] == "polyhedron" for g in p["grains"])
+        assert all(g.get("habit") for g in p["grains"])
 
+    # Run Mica Flowing with 60 irregular quartz + platy mica grains for full real settling physics
     st = AppState(workdir=tmp_path)
     st.load_preset("mica_flowing")
+    st.config["setup"]["n_grains"] = 60
     st.config["setup"]["backend"] = "cpu"
-    st.config["timeline"]["target_frames"] = 16
-    st.config["timeline"]["compaction"]["ramp_steps"] = 12
+    st.config["timeline"]["target_frames"] = 20
+    st.config["timeline"]["compaction"]["ramp_steps"] = 20
 
     sim, tl = st.build_simulation()
     run = run_timeline(sim, tl)
-    assert len(run.frames) >= 12
-    final_pos = run.frames[-1]["positions_m"]
-    assert final_pos.shape[0] >= 180
-    # Grains should settle cleanly toward the lower portion of the container (not stuck near top)
+    assert len(run.frames) >= 16
+
+    # 1. Honest physics clock: timeline_t_s == time_s on every frame, and real settling >= 0.18 s
+    for fr in run.frames:
+        assert fr["timeline_t_s"] == pytest.approx(fr["time_s"], abs=1e-9)
+    settling_frames = [fr for fr in run.frames if fr["stage"] == "settling"]
+    assert settling_frames, "Expected settling frames"
+    assert settling_frames[-1]["time_s"] >= 0.18, f"Expected real settling >= 0.18 s, got {settling_frames[-1]['time_s']}"
+
+    # 2. 100% continuous grain entry & real settling onto lower bed BEFORE vibration/compaction
+    assert settling_frames[0]["positions_m"].shape[0] < 60
+    end_settle_pos = settling_frames[-1]["positions_m"]
+    n_poly_end = len((settling_frames[-1].get("polyhedra") or {}).get("centers_m", []))
+    n_bent_end = len((settling_frames[-1].get("bent_plates") or {}).get("mat_ids", []))
+    assert n_poly_end + n_bent_end == 60
     h_m = run.container.height_mm * 1e-3
-    median_z = float(np.median(final_pos[:, 2]))
-    assert median_z < 0.55 * h_m
+    median_z_settled = float(np.median(end_settle_pos[:, 2]))
+    assert median_z_settled < 0.35 * h_m, f"Grains did not settle into lower bed: median_z={median_z_settled*1e3:.2f} mm"
+
+    # 3. Irregular polyhedra shapes + habits flow through state.py -> frames_meta
+    st.store_run(run)
+    assert st.frames_meta is not None
+    pm = st.frames_meta["poly_meshes"]
+    n_bent_m = (st.frames_meta.get("deform") or {}).get("bent", {}).get("n_plates", 0)
+    assert pm is not None and len(pm["meshes"]) + n_bent_m == 60
+    habits = {m["h"] for m in pm["meshes"]}
+    assert "subangular" in habits and ("platy" in habits or n_bent_m > 0)
+
+    # 4. Bed-only porosity (no 0.95 empty-box mismatch) & smooth compaction stress
+    final_phi = run.frames[-1]["porosity"]
+    assert np.isfinite(final_phi) and 0.10 < final_phi < 0.75
+    comp_stresses = [fr["stress_mpa"] for fr in run.frames if fr["stage"] == "compaction"]
+    if len(comp_stresses) >= 3:
+        assert all(s >= 0.0 for s in comp_stresses)
 
 
 def test_video_export_validation_and_360p_combined_and_separate_zip(tmp_path):

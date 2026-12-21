@@ -165,6 +165,22 @@ impl<R: Real> FluidField<R> {
         porosity: f64,
         z_locked_2d: bool,
     ) -> [f64; 3] {
+        self.sphere_force_with_drag_mult(pos, v_particle, radius, 1.0, gravity, porosity, z_locked_2d)
+    }
+
+    /// Buoyancy + drag on one sphere, with optional hydrodynamic diameter multiplier for
+    /// bonded-cluster sub-spheres (drag computed at r_eq = radius * drag_mult and scaled by
+    /// volume fraction (radius / r_eq)^3 so the cluster settles at its true equivalent speed).
+    pub fn sphere_force_with_drag_mult(
+        &self,
+        pos: [f64; 3],
+        v_particle: [f64; 3],
+        radius: f64,
+        drag_mult: f64,
+        gravity: [f64; 3],
+        porosity: f64,
+        z_locked_2d: bool,
+    ) -> [f64; 3] {
         let vol = 4.0 / 3.0 * std::f64::consts::PI * radius.powi(3);
         let rho = self.density.to_f64();
         let uf = self.velocity_at(pos);
@@ -173,7 +189,11 @@ impl<R: Real> FluidField<R> {
             uf[1] - v_particle[1],
             uf[2] - v_particle[2],
         ];
-        let drag = self.drag_force_sphere(2.0 * radius, v_rel, porosity);
+        let m = drag_mult.max(1.0);
+        let r_drag = radius * m;
+        let vol_scale = 1.0 / (m * m * m);
+        let raw_drag = self.drag_force_sphere(2.0 * r_drag, v_rel, porosity);
+        let drag = [raw_drag[0] * vol_scale, raw_drag[1] * vol_scale, raw_drag[2] * vol_scale];
         let mut f = [
             drag[0] - rho * vol * gravity[0],
             drag[1] - rho * vol * gravity[1],
@@ -187,6 +207,16 @@ impl<R: Real> FluidField<R> {
 
     /// Apply buoyancy and drag to all active spheres in parallel.
     pub fn apply_fluid_forces(&self, world: &mut World<R>, bulk_porosity: f64) {
+        self.apply_fluid_forces_with_drag_mult(world, bulk_porosity, 1.0);
+    }
+
+    /// Apply buoyancy and drag with an optional bonded-cluster hydrodynamic diameter multiplier.
+    pub fn apply_fluid_forces_with_drag_mult(
+        &self,
+        world: &mut World<R>,
+        bulk_porosity: f64,
+        drag_mult: f64,
+    ) {
         if !self.enabled {
             return;
         }
@@ -213,10 +243,11 @@ impl<R: Real> FluidField<R> {
                     return;
                 }
                 let v = [vel[i][0].to_f64(), vel[i][1].to_f64(), vel[i][2].to_f64()];
-                let df = self.sphere_force(
+                let df = self.sphere_force_with_drag_mult(
                     positions[i],
                     v,
                     radius[i].to_f64(),
+                    drag_mult,
                     g,
                     bulk_porosity,
                     z_locked,

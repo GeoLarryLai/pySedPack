@@ -195,6 +195,16 @@ def register_routes(app: FastAPI, state: AppState, runner: JobRunner) -> None:
             headers={"Cache-Control": "no-store"},
         )
 
+    @app.get("/api/deform.bin")
+    def deform_bin():
+        if state.deform_bin is None:
+            raise HTTPException(404, "No deformation mesh data")
+        return Response(
+            content=state.deform_bin,
+            media_type="application/octet-stream",
+            headers={"Cache-Control": "no-store"},
+        )
+
     @app.post("/api/poroperm")
     def compute_poroperm(body: dict[str, Any] = Body(default={})):
         use_pnm = bool(body.get("use_pnm", False))
@@ -229,6 +239,7 @@ def register_routes(app: FastAPI, state: AppState, runner: JobRunner) -> None:
             run.radii_m,
             run.mat_ids,
             polyhedra=run.polyhedra,
+            bent_plates=run.bent_plates,
             container_mm=(c.width_mm, c.depth_mm, c.height_mm),
             slice_axis=axis,
             slice_pos_m=pos_m,

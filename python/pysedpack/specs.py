@@ -30,6 +30,8 @@ class GrainSpec:
     aspect_ratio: Optional[float] = None
     zingg_ratios: Optional[Tuple[float, float]] = None
     roundness: Optional[str] = None
+    deform_bend: bool = False
+    deform_flatten: bool = False
 
     def __post_init__(self) -> None:
         if not (0.0 < self.fraction <= 1.0):
@@ -134,6 +136,9 @@ class GrainSpec:
         aspect_ratio: Optional[float] = None,
         zingg_ratios: Optional[Tuple[float, float]] = None,
         roundness: Optional[str] = None,
+        yield_mpa: Optional[float] = None,
+        deform_bend: bool = False,
+        deform_flatten: bool = False,
     ) -> "GrainSpec":
         """True convex sphero-polyhedron grain.
 
@@ -175,6 +180,9 @@ class GrainSpec:
             aspect_ratio=aspect_ratio,
             zingg_ratios=zingg_ratios,
             roundness=habit if habit in ("angular", "subangular", "subrounded", "rounded", "well_rounded") else None,
+            yield_mpa=yield_mpa,
+            deform_bend=deform_bend,
+            deform_flatten=deform_flatten,
         )
 
     @classmethod
@@ -201,6 +209,28 @@ class GrainSpec:
         )
 
 
+
+
+def water_viscosity_pa_s(temperature_c: float) -> float:
+    """Liquid water dynamic viscosity (Pa*s), Vogel fit anchored to 1.002e-3 Pa*s at 20 C."""
+    t_c = float(temperature_c)
+    if abs(t_c - 20.0) < 1e-12:
+        return 1.002e-3
+    t_clamped = max(0.0, min(200.0, t_c))
+    mu_raw = 2.414e-5 * (10.0 ** (247.8 / (t_clamped + 273.15 - 140.0)))
+    mu_20 = 2.414e-5 * (10.0 ** (247.8 / (20.0 + 273.15 - 140.0)))
+    return float(1.002e-3 * (mu_raw / mu_20))
+
+
+def effective_yield_mpa(yield_mpa: float, temperature_c: float = 20.0) -> float:
+    """Apply mild thermal softening to ductile yield stress when temperature_c != 20 C."""
+    y = float(yield_mpa)
+    t_c = float(temperature_c)
+    if abs(t_c - 20.0) < 1e-12:
+        return y
+    return float(y * max(0.25, 1.0 - 0.002 * (t_c - 20.0)))
+
+
 @dataclass(frozen=True)
 class FluidSpec:
     """One-way coupled ambient fluid specification."""
@@ -217,6 +247,7 @@ class FluidSpec:
     # Display-only boundary-layer flow profile (does not change the physics).
     avg_velocity_mps: float = 0.0
     lateral_drag: str = "open"
+    temperature_c: float = 20.0
 
     def __post_init__(self) -> None:
         if self.lateral_drag not in ("open", "banks", "walls"):
@@ -225,8 +256,14 @@ class FluidSpec:
             raise ValueError("avg_velocity_mps must be >= 0")
 
     @property
+    def effective_viscosity_pa_s(self) -> float:
+        if self.name == "water" and abs(self.temperature_c - 20.0) >= 1e-12 and abs(self.viscosity_pa_s - 1.002e-3) < 1e-9:
+            return water_viscosity_pa_s(self.temperature_c)
+        return self.viscosity_pa_s
+
+    @property
     def kinematic_viscosity_m2_s(self) -> float:
-        return self.viscosity_pa_s / self.density_kg_m3
+        return self.effective_viscosity_pa_s / self.density_kg_m3
 
     @classmethod
     def vacuum(cls) -> "FluidSpec":
@@ -254,6 +291,7 @@ class FluidSpec:
         velocity_m_s: Tuple[float, float, float] = (0.0, 0.0, 0.0),
         drag_c1: float = 18.0,
         drag_c2: float = 0.4,
+        temperature_c: float = 20.0,
     ) -> "FluidSpec":
         return cls(
             name="water",
@@ -264,6 +302,7 @@ class FluidSpec:
             drag_c1=drag_c1,
             drag_c2=drag_c2,
             enabled=True,
+            temperature_c=temperature_c,
         )
 
 

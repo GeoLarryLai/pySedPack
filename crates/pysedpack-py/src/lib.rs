@@ -949,7 +949,7 @@ impl PyEngine {
             // Sphere contacts reset last_stress each force evaluation; add the polyhedra
             // reaction on the platen (computed afterwards) so polyhedron-only packs report stress.
             let mut stress = p.last_stress;
-            if p.area > 0.0 && !e.polyhedra.is_empty() && e.world.len() == 0 {
+            if p.area > 0.0 && !e.polyhedra.is_empty() {
                 stress += e.polyhedra.last_platen_force / p.area;
             }
             (p.offset, p.velocity_n, stress, p.last_inertial_number)

@@ -110,7 +110,7 @@ def _grain_color(mat_id, grain_names):
     return DEFAULT_PALETTE[mat_id % len(DEFAULT_PALETTE)]
 
 
-def plot_virtual_thin_section(positions_m, radii_m=None, mat_ids=None, *, polyhedra=None, container_mm=None,
+def plot_virtual_thin_section(positions_m, radii_m=None, mat_ids=None, *, polyhedra=None, bent_plates=None, container_mm=None,
                               slice_axis="y", slice_pos_m=None, grain_names=None,
                               epoxy_color="#2B7BBA", ax=None, title=None,
                               save_path=None):
@@ -120,9 +120,28 @@ def plot_virtual_thin_section(positions_m, radii_m=None, mat_ids=None, *, polyhe
     r_cut = sqrt(r^2 - (c - c_slice)^2). Returns (fig, ax, areal_porosity).
     """
     if polyhedra is not None:
-        return plot_polyhedra_thin_section(
+        fig, ax_out, phi_out = plot_polyhedra_thin_section(
             polyhedra, slice_axis=slice_axis, slice_pos_m=slice_pos_m, grain_names=grain_names,
-            container_mm=container_mm, epoxy_color=epoxy_color, ax=ax, title=title, save_path=save_path)
+            container_mm=container_mm, epoxy_color=epoxy_color, ax=ax, title=title, save_path=None)
+        if bent_plates is not None and len(bent_plates.get("mat_ids", [])) > 0:
+            from matplotlib.patches import Polygon as MplPolygon
+            from .deformation import slice_bent_plate_2d
+            bp_v = np.asarray(bent_plates["vertices_m"], dtype=np.float64) * _M2MM
+            bp_m = np.asarray(bent_plates["mat_ids"], dtype=np.int32)
+            ax_idx = _AXES[slice_axis]
+            u_idx = 1 if slice_axis == "x" else 0
+            v_idx = 1 if slice_axis == "z" else 2
+            s_mm = (slice_pos_m if slice_pos_m is not None else 0.0) * _M2MM
+            bp_patches, bp_cols = [], []
+            for bi in range(bp_v.shape[0]):
+                col_b = _grain_color(int(bp_m[bi]), grain_names)
+                for seg_poly in slice_bent_plate_2d(bp_v[bi], ax_idx, s_mm, u_idx, v_idx):
+                    bp_patches.append(MplPolygon(seg_poly, closed=True))
+                    bp_cols.append(col_b)
+            if bp_patches:
+                ax_out.add_collection(PatchCollection(bp_patches, facecolors=bp_cols, edgecolors="#1E1E1E", linewidths=0.45, zorder=4))
+        _finish(fig, save_path)
+        return fig, ax_out, phi_out
 
     pos, rad, ids = _prep(positions_m, radii_m, mat_ids)
     if pos.shape[1] != 3:
@@ -1151,72 +1170,6 @@ def _draw_pile_3d(ax, frame, *, container_mm, view_height_mm, slice_axis, slice_
     ax.set_title("3D grain pile (cyan = slice plane)", fontsize=12, pad=2)
 
 
-def _stage_weighted_indices(frames, max_frames, stage_weights, trim_settling_idle=True,
-                            settling_idle_tail_frac=0.12):
-    """Pick displayed frame indices so each stage gets video time proportional to its weight.
-
-    Contiguous runs of the same "stage" are treated as one segment. When
-    trim_settling_idle is True, the motionless tail of a settling run (after the last
-    frame where any grain centre moved more than ~1% of the median grain diameter) is
-    shortened, keeping only settling_idle_tail_frac of that tail so the landed pile is
-    shown briefly before shaking starts. Each segment keeps its first and last frame.
-    """
-    n = len(frames)
-    stages = [str(fr.get("stage", "")) for fr in frames]
-    runs = []
-    start = 0
-    for i in range(1, n + 1):
-        if i == n or stages[i] != stages[start]:
-            runs.append([stages[start], start, i - 1])
-            start = i
-    if trim_settling_idle:
-        for run in runs:
-            name, a, b = run
-            if name != "settling" or b - a < 4:
-                continue
-            centres = [np.asarray(frames[i].get("polyhedra", {}).get("centers_m", []), dtype=float).reshape(-1, 3)
-                       for i in range(a, b + 1)]
-            if any(len(c) == 0 for c in centres) or len({len(c) for c in centres}) != 1:
-                continue
-            radii = np.asarray(frames[b]["polyhedra"].get("eq_radii_m", []), dtype=float).reshape(-1)
-            diam = float(np.median(radii)) * 2.0 if radii.size else 250e-6
-            tol = 0.01 * diam
-            move = [float(np.linalg.norm(centres[k] - centres[k - 1], axis=1).max()) for k in range(1, len(centres))]
-            active = [k for k, m in enumerate(move, start=1) if m > tol]
-            if not active:
-                continue
-            last = a + active[-1]
-            tail = b - last
-            if tail > 0:
-                run[2] = min(b, last + int(round(max(settling_idle_tail_frac, 0.0) * tail)))
-    weights = [float(stage_weights.get(r[0], 1.0)) for r in runs]
-    if any(w < 0 for w in weights) or sum(weights) <= 0:
-        raise ValueError("stage_weights must be non-negative and not all zero")
-    lengths = [r[2] - r[1] + 1 for r in runs]
-    budget = int(max_frames) if max_frames is not None else sum(lengths)
-    budget = max(budget, 2 * len(runs))
-    raw = [budget * w / sum(weights) for w in weights]
-    alloc = [max(1, int(np.floor(v))) for v in raw]
-    order = sorted(range(len(runs)), key=lambda k: raw[k] - np.floor(raw[k]), reverse=True)
-    k = 0
-    while sum(alloc) < budget:
-        alloc[order[k % len(order)]] += 1
-        k += 1
-    while sum(alloc) > budget:
-        j = max(range(len(runs)), key=lambda q: alloc[q])
-        if alloc[j] <= 1:
-            break
-        alloc[j] -= 1
-    keep = []
-    for (name, a, b), m, L in zip(runs, alloc, lengths):
-        m = min(m, L)
-        if m == 1:
-            keep.append(b)
-        else:
-            keep.extend(a + int(round(v)) for v in np.linspace(0, L - 1, m))
-    return sorted(set(keep))
-
-
 def export_animation(frames, path, *, size=None, aspect_ratio="16:9", dpi=100,
                      fps=24, stride=1, crf=20, format=None, preset="medium",
                      metrics=("porosity", "permeability_md", "deposited_volume_mm3", "stress_mpa"),
@@ -1226,9 +1179,8 @@ def export_animation(frames, path, *, size=None, aspect_ratio="16:9", dpi=100,
                      epoxy_color="#2B7BBA", metrics_series=None, view="2d",
                      elev=24.0, azim=-62.0, workers=None, max_frames=None,
                      cylinder_radius_mm=None, horizontal_slice_z_mm=None, display_height_mm=None,
-                     stage_weights=None, trim_settling_idle=True, settling_idle_tail_frac=0.12,
-                     avg_velocity_mps=0.0, lateral_drag="open", flow_profile_exponent=1.0 / 7.0,
-                     _frame_range=None, _tmpdir=None):
+                     _frame_range=None, _tmpdir=None,
+                     stage_weights=None, trim_settling_idle=False, settling_idle_tail_frac=0.15):
     """Render recorded simulation frames to an MP4 (H.264, yuv420p) or GIF animation.
 
     Simulation and rendering are decoupled: frames is a list of dicts (or an .npz with
@@ -1259,11 +1211,7 @@ def export_animation(frames, path, *, size=None, aspect_ratio="16:9", dpi=100,
         raise ValueError("frames is empty")
     stride = max(int(stride), 1)
     frames = frames[::stride]
-    if stage_weights is not None:
-        frames = [frames[i] for i in _stage_weighted_indices(
-            frames, max_frames, dict(stage_weights), trim_settling_idle=trim_settling_idle,
-            settling_idle_tail_frac=settling_idle_tail_frac)]
-    elif max_frames is not None and len(frames) > int(max_frames) >= 2:
+    if max_frames is not None and len(frames) > int(max_frames) >= 2:
         keep = set(int(round(v)) for v in np.linspace(0, len(frames) - 1, int(max_frames)))
         keep.update((0, len(frames) - 1))
         for i in range(1, len(frames)):
@@ -1348,7 +1296,7 @@ def export_animation(frames, path, *, size=None, aspect_ratio="16:9", dpi=100,
     ax_3d = None
     if side3d:
         n_rows = 4 if four else max(len(metrics), 1)
-        gs = fig.add_gridspec(n_rows, 3, width_ratios=[1.18, 0.78, 0.92], hspace=0.42, wspace=0.38,
+        gs = fig.add_gridspec(n_rows, 3, width_ratios=[1.18, 0.78, 0.92], hspace=0.42, wspace=0.30,
                               left=0.005, right=0.975, top=0.885, bottom=0.075)
         ax_3d = fig.add_subplot(gs[:, 0], projection="3d")
         ax_horiz = None
@@ -1358,8 +1306,7 @@ def export_animation(frames, path, *, size=None, aspect_ratio="16:9", dpi=100,
             ax_horiz = fig.add_subplot(gs_mid[1, 0])
         else:
             ax_main = fig.add_subplot(gs[:, 1])
-        gs_right = gs[:, 2].subgridspec(n_rows, 1, hspace=0.42 * max(1.0, 1080.0 / height_px))
-        metric_axes = [fig.add_subplot(gs_right[i, 0]) for i in range(len(metrics))]
+        metric_axes = [fig.add_subplot(gs[i, 2]) for i in range(len(metrics))]
     elif metrics:
         if portrait:
             gs = fig.add_gridspec(1 + len(metrics), 1, height_ratios=[2.2] + [1] * len(metrics),
@@ -1374,7 +1321,6 @@ def export_animation(frames, path, *, size=None, aspect_ratio="16:9", dpi=100,
     else:
         ax_main = fig.add_subplot(111)
         metric_axes = []
-    fscale = min(1.0, height_px / 1080.0) if side3d else 1.0
     banner = fig.text(0.5, 0.955, "", ha="center", va="center", fontsize=max(10, height_px / 60),
                       fontweight="bold", color="#222222")
 
@@ -1407,9 +1353,7 @@ def export_animation(frames, path, *, size=None, aspect_ratio="16:9", dpi=100,
                                  metrics_series=metrics_series, view=view, elev=elev, azim=azim, metrics=metrics,
                                  cylinder_radius_mm=cylinder_radius_mm,
                                  horizontal_slice_z_mm=horizontal_slice_z_mm,
-                                 display_height_mm=display_height_mm,
-                                 avg_velocity_mps=avg_velocity_mps, lateral_drag=lateral_drag,
-                                 flow_profile_exponent=flow_profile_exponent)))
+                                 display_height_mm=display_height_mm)))
                     for jb in jobs:
                         jb.result()
                 n = len(frames)
@@ -1434,13 +1378,6 @@ def export_animation(frames, path, *, size=None, aspect_ratio="16:9", dpi=100,
     try:
         n = len(frames)
         t0, t1 = float(times[0]), float(times[-1])
-        def _finite_limits(lo, hi, fallback=(0.0, 1.0)):
-            lo, hi = float(lo), float(hi)
-            if not (np.isfinite(lo) and np.isfinite(hi)):
-                return fallback
-            if hi <= lo:
-                return lo, lo + 1.0
-            return lo, hi
         frame_start = 0 if _frame_range is None else int(_frame_range[0])
         frame_end = n if _frame_range is None else int(_frame_range[1])
         lines = []
@@ -1454,7 +1391,7 @@ def export_animation(frames, path, *, size=None, aspect_ratio="16:9", dpi=100,
                                        if frames[idx_tr].get("stage") != frames[idx_tr - 1].get("stage")]
                         for idx_tr in transitions:
                             axm.axvline(times[idx_tr], color="#666666", ls="--", lw=1.1, alpha=0.75)
-                        axm.set_xlim(*_finite_limits(t0, t1 if t1 > t0 else t0 + 1.0))
+                        axm.set_xlim(t0, t1 if t1 > t0 else t0 + 1.0)
                         if mname == "accel":
                             curves = [("accel_x_g", r"$a_x$ (+right / $-$left)", "#D55E00"),
                                       ("accel_z_g", r"$a_z$ (+up / $-$down)", "#0072B2")]
@@ -1475,23 +1412,22 @@ def export_animation(frames, path, *, size=None, aspect_ratio="16:9", dpi=100,
                         vmin, vmax = float(np.nanmin(cat)), float(np.nanmax(cat))
                         if mname == "accel":
                             lim = max(abs(vmin), abs(vmax), 0.1) * 1.15
-                            axm.set_ylim(*_finite_limits(-lim, lim, (-1.0, 1.0)))
+                            axm.set_ylim(-lim, lim)
                             axm.axhline(0.0, color="#444444", ls="--", lw=1.2)
                         else:
                             pad = 0.08 * (vmax - vmin) if vmax > vmin else 1.0
-                            axm.set_ylim(*_finite_limits(min(0.0, vmin - pad), vmax + pad))
+                            axm.set_ylim(min(0.0, vmin - pad), vmax + pad)
                             axm.axhline(0.0, color="#444444", ls=":", lw=0.8)
-                        axm.legend(loc="upper left", fontsize=9.5 * fscale, frameon=False, ncol=2 if mname == "accel" else 1,
+                        axm.legend(loc="upper left", fontsize=9.5, frameon=False, ncol=2 if mname == "accel" else 1,
                                    handlelength=1.4, borderaxespad=0.2)
                         from matplotlib.ticker import MaxNLocator
-                        axm.set_ylabel(ylab, fontsize=12 * fscale, fontweight="semibold", labelpad=8 * fscale)
-                        axm.tick_params(labelsize=12 * fscale, width=1.0, length=4)
+                        axm.set_ylabel(ylab, fontsize=12, fontweight="semibold")
+                        axm.tick_params(labelsize=12, width=1.0, length=4)
                         axm.yaxis.set_major_locator(MaxNLocator(5))
                         axm.xaxis.set_major_locator(MaxNLocator(5))
-                        axm.tick_params(axis="y", pad=3)
                         _minimal_axes(axm)
                         if mi == len(metrics) - 1:
-                            axm.set_xlabel(f"time ({time_unit})", fontsize=13 * fscale, fontweight="semibold")
+                            axm.set_xlabel(f"time ({time_unit})", fontsize=13, fontweight="semibold")
                         else:
                             axm.tick_params(labelbottom=False)
                         lines.append(None)
@@ -1503,14 +1439,14 @@ def export_animation(frames, path, *, size=None, aspect_ratio="16:9", dpi=100,
                 (ln,) = axm.plot([], [], color=color, lw=1.8)
                 (dot,) = axm.plot([], [], "o", color=color, ms=4)
                 lines.append((ln, dot, vals))
-                axm.set_xlim(*_finite_limits(t0, t1 if t1 > t0 else t0 + 1.0))
+                axm.set_xlim(t0, t1 if t1 > t0 else t0 + 1.0)
                 if mname in ("permeability_md", "permeability_darcy") and np.nanmin(vals) > 0:
                     axm.set_yscale("log")
-                    axm.set_ylim(*_finite_limits(float(np.nanmin(vals)) / 3.0, float(np.nanmax(vals)) * 3.0, (1.0, 10.0)))
+                    axm.set_ylim(float(np.nanmin(vals)) / 3.0, float(np.nanmax(vals)) * 3.0)
                 else:
                     vmin, vmax = float(np.nanmin(vals)), float(np.nanmax(vals))
                     pad = 0.08 * (vmax - vmin) if vmax > vmin else max(abs(vmax) * 0.1, 1e-6)
-                    axm.set_ylim(*_finite_limits(max(vmin - pad, 0.0) if vmin >= 0 else vmin - pad, vmax + pad))
+                    axm.set_ylim(max(vmin - pad, 0.0) if vmin >= 0 else vmin - pad, vmax + pad)
                 # Mark stage transitions with subtle vertical dashed lines
                 transitions = [idx_tr for idx_tr in range(1, len(frames))
                                if frames[idx_tr].get("stage") != frames[idx_tr - 1].get("stage")]
@@ -1526,33 +1462,19 @@ def export_animation(frames, path, *, size=None, aspect_ratio="16:9", dpi=100,
                         for si, st in enumerate(seg_stages):
                             xa, xb = float(times[bounds[si]]), float(times[min(bounds[si + 1], len(frames) - 1)])
                             axm.text(0.5 * (xa + xb), 1.04, short.get(st, st), transform=axm.get_xaxis_transform(),
-                                     ha="center", va="bottom", fontsize=12 * fscale, fontweight="semibold", color="#333333",
+                                     ha="center", va="bottom", fontsize=12, fontweight="semibold", color="#333333",
                                      clip_on=False)
-                    axm.set_ylabel(label, fontsize=13 * fscale, fontweight="semibold", labelpad=8 * fscale)
-                    axm.tick_params(labelsize=12 * fscale, width=1.0, length=4)
+                    axm.set_ylabel(label, fontsize=13, fontweight="semibold")
+                    axm.tick_params(labelsize=12, width=1.0, length=4)
                     if axm.get_yscale() == "log":
                         axm.yaxis.set_major_locator(LogLocator(base=10.0, numticks=5))
                         axm.yaxis.set_minor_formatter(NullFormatter())
-                        from matplotlib.ticker import FuncFormatter
-
-                        def _compact_pow10(v, _pos=None):
-                            if v <= 0:
-                                return ""
-                            e = np.log10(v)
-                            if abs(e - round(e)) < 1e-6:
-                                return rf"$10^{{{int(round(e))}}}$"
-                            return f"{v:.3g}"
-                        axm.yaxis.set_major_formatter(FuncFormatter(_compact_pow10))
                     else:
-                        from matplotlib.ticker import ScalarFormatter
-                        sf = ScalarFormatter(useMathText=True)
-                        sf.set_powerlimits((-3, 4))
-                        axm.yaxis.set_major_formatter(sf)
                         axm.yaxis.set_major_locator(MaxNLocator(4))
                     axm.xaxis.set_major_locator(MaxNLocator(5))
                     _minimal_axes(axm)
                     if mi == len(metrics) - 1:
-                        axm.set_xlabel(f"time ({time_unit})", fontsize=13 * fscale, fontweight="semibold")
+                        axm.set_xlabel(f"time ({time_unit})", fontsize=13, fontweight="semibold")
                     else:
                         axm.tick_params(labelbottom=False)
                     continue
@@ -1572,24 +1494,14 @@ def export_animation(frames, path, *, size=None, aspect_ratio="16:9", dpi=100,
             fr = frames[i]
             if core:
                 ax_main.clear()
-                flow_on = (float(avg_velocity_mps) > 0.0
-                           and str(fr.get("stage", "settling")) == "settling")
-                z_bed = _settled_bed_top_mm(frames, i) if flow_on else 0.0
                 _draw_core_vertical(ax_main, fr, radius_mm=core_R, view_height_mm=core_top,
                                     grain_names=grain_names, epoxy_color=epoxy_color)
-                if flow_on:
-                    _draw_flow_profile_xz(ax_main, z_bed, core_top, float(avg_velocity_mps),
-                                          exponent=flow_profile_exponent, radius_mm=core_R)
                 ax_horiz.clear()
                 _draw_core_horizontal(ax_horiz, fr, radius_mm=core_R, slice_z_mm=core_hz,
                                       grain_names=grain_names, epoxy_color=epoxy_color)
                 ax_3d.clear()
                 _draw_core_3d(ax_3d, fr, radius_mm=core_R, view_height_mm=core_top,
                               grain_names=grain_names, slice_z_mm=core_hz, elev=elev, azim=azim)
-                if flow_on:
-                    _draw_flow_profile_3d(ax_3d, z_bed, core_top, float(avg_velocity_mps),
-                                          exponent=flow_profile_exponent, radius_mm=core_R,
-                                          lateral_drag=lateral_drag)
             else:
                 ax_main.clear()
                 _draw_section_panel(ax_main, fr, container_mm=container_mm, slice_axis=slice_axis,
@@ -1666,186 +1578,6 @@ def _clip_poly_disk(poly, cx, cy, radius, n=128):
                 t = dp / (dp - dq)
                 out.append(p + t * (q - p))
     return np.asarray(out, float) if len(out) >= 3 else None
-
-
-def flow_profile_velocity(z, z_bed, z_top, avg_velocity_mps, exponent=1.0 / 7.0, lateral_factor=1.0):
-    """Open-channel boundary-layer power-law profile above the deposited bed.
-
-    u(z) = u_max * eta**p with eta = (z - z_bed) / (z_top - z_bed), normalised so the
-    depth average of u equals avg_velocity_mps: u_max = (1 + p) * avg_velocity_mps.
-    u = 0 at and below z_bed (no-slip at the sediment-water interface).
-    lateral_factor scales the profile for lateral bank/wall drag (1 for open water).
-    """
-    z = np.asarray(z, dtype=float)
-    p = float(exponent)
-    h = float(z_top) - float(z_bed)
-    if h <= 0.0:
-        return np.zeros_like(z)
-    eta = np.clip((z - float(z_bed)) / h, 0.0, 1.0)
-    u = (1.0 + p) * float(avg_velocity_mps) * eta ** p * float(lateral_factor)
-    return np.where(z <= float(z_bed), 0.0, u)
-
-
-def lateral_drag_factor(lateral_pos, half_width, lateral_drag="open"):
-    """1.0 for open water (no bank drag); parabolic 1 - (y'/half_width)**2 for banks/walls."""
-    if lateral_drag == "open":
-        return np.ones_like(np.asarray(lateral_pos, dtype=float))
-    if lateral_drag not in ("banks", "walls"):
-        raise ValueError("lateral_drag must be 'open', 'banks' or 'walls'")
-    t = np.clip(np.asarray(lateral_pos, dtype=float) / float(half_width), -1.0, 1.0)
-    return 1.0 - t ** 2
-
-
-def _settled_bed_top_mm(frames, i):
-    """Top of the sediment at displayed frame i (mm): 99th percentile of all grain-vertex
-    heights, smoothed over neighbouring displayed frames of the same stage (0 if empty)."""
-    stage = str(frames[i].get("stage", ""))
-    vals = []
-    for j in range(max(0, i - 2), min(len(frames), i + 3)):
-        if str(frames[j].get("stage", "")) != stage:
-            continue
-        g = _frame_geometry(frames[j])
-        if g is None:
-            continue
-        v = np.asarray(g["vertices_m"], dtype=float).reshape(-1, 3)
-        if len(v):
-            vals.append(float(np.percentile(v[:, 2], 99.0)) * _M2MM)
-    return float(np.median(vals)) if vals else 0.0
-
-
-_FLOW_COLOR = "#0B3D91"
-
-
-def _draw_flow_profile_xz(ax, z_bed, z_top, avg_velocity_mps, *, exponent, radius_mm):
-    """Textbook profile view on the vertical x-z section: envelope curve + horizontal arrows."""
-    from matplotlib.patches import FancyArrowPatch
-    h = z_top - z_bed
-    if h < 0.25:
-        return
-    umax = (1.0 + exponent) * avg_velocity_mps
-    x0 = 0.10
-    L = 0.62 * 2.0 * radius_mm
-    zs = np.linspace(z_bed, z_top, 80)
-    us = flow_profile_velocity(zs, z_bed, z_top, avg_velocity_mps, exponent)
-    xs = x0 + L * us / umax
-    ax.plot([x0, x0], [z_bed, z_top], color=_FLOW_COLOR, lw=1.3, alpha=0.9, zorder=8)
-    ax.plot(xs, zs, color=_FLOW_COLOR, lw=1.8, alpha=0.9, zorder=8)
-    for f in np.linspace(0.10, 0.97, 6):
-        z = z_bed + f * h
-        u = float(flow_profile_velocity(z, z_bed, z_top, avg_velocity_mps, exponent))
-        ax.add_patch(FancyArrowPatch((x0, z), (x0 + L * u / umax, z), arrowstyle="-|>",
-                                     mutation_scale=9, lw=1.1, color=_FLOW_COLOR,
-                                     shrinkA=0, shrinkB=0, zorder=9))
-    box = dict(facecolor="white", edgecolor="none", alpha=0.7, pad=0.6)
-    ax.text(x0 + L * 0.99, z_top - 0.035 * h, r"$u_{max}$", color=_FLOW_COLOR, fontsize=9,
-            ha="right", va="top", zorder=9, bbox=box)
-    ax.text(2.0 * radius_mm - 0.06, z_bed + 0.66 * h, r"Flow $u(z)$", color=_FLOW_COLOR,
-            fontsize=9, ha="right", va="center", fontweight="semibold", zorder=9, bbox=box)
-
-
-class _Arrow3D:
-    """Factory holder for a 3D FancyArrowPatch with a small solid triangular head."""
-
-    @staticmethod
-    def make(start, end, color, lw=1.1, mutation_scale=9):
-        from matplotlib.patches import FancyArrowPatch
-        from mpl_toolkits.mplot3d import proj3d
-
-        class Arrow3D(FancyArrowPatch):
-            def __init__(self):
-                super().__init__((0, 0), (0, 0), arrowstyle="-|>", mutation_scale=mutation_scale,
-                                 lw=lw, color=color, shrinkA=0, shrinkB=0)
-                self._xyz = (tuple(start), tuple(end))
-
-            def do_3d_projection(self, renderer=None):
-                (x0, y0, z0), (x1, y1, z1) = self._xyz
-                xs, ys, zs = proj3d.proj_transform([x0, x1], [y0, y1], [z0, z1], self.axes.M)
-                self.set_positions((xs[0], ys[0]), (xs[1], ys[1]))
-                return float(np.max(zs))
-
-        return Arrow3D()
-
-
-def _draw_flow_profile_3d(ax, z_bed, z_top, avg_velocity_mps, *, exponent, radius_mm, lateral_drag="open"):
-    """3D open-channel velocity profile above the deposited bed.
-
-    Draws a translucent curved arrow-front surface (the locus of the arrow tips) plus
-    projected 2D profile curves and small solid arrows on the camera-facing vertical
-    face and on the top water surface. lateral_drag="open": uniform across y;
-    "banks"/"walls": parabolic lateral drag dropping to 0 at the cylinder wall.
-    """
-    from mpl_toolkits.mplot3d.art3d import Poly3DCollection
-
-    h = z_top - z_bed
-    if h < 0.25:
-        return
-    ax.computed_zorder = False
-    R = float(radius_mm)
-    cx = cy = R
-    umax = (1.0 + exponent) * avg_velocity_mps
-    L = 0.80 * R
-    x0 = cx - 0.80 * R
-    banks = lateral_drag != "open"
-    if lateral_drag not in ("open", "banks", "walls"):
-        raise ValueError("lateral_drag must be 'open', 'banks' or 'walls'")
-    col = _FLOW_COLOR
-    Z = 60  # drawn after grains/planes: explicit layering keeps the profile visible
-
-    def lat(y):
-        return float(lateral_drag_factor(y - cy, R, lateral_drag)) if banks else 1.0
-
-    def tip_x(z, y):
-        u = float(flow_profile_velocity(z, z_bed, z_top, avg_velocity_mps, exponent, lat(y)))
-        return x0 + L * u / umax
-
-    # Lateral extent inside the cylinder at the front (camera-facing, -y) side.
-    x0 = cx - 0.62 * R
-    y_front = cy - 0.62 * R
-    y_back = cy + 0.62 * R
-    ys = np.linspace(y_front, y_back, 25 if banks else 2)
-    zs = np.linspace(z_bed, z_top, 40)
-    X = np.array([[tip_x(z, y) for y in ys] for z in zs])
-    Y = np.tile(ys, (len(zs), 1))
-    ZZ = np.tile(zs[:, None], (1, len(ys)))
-    surf = ax.plot_surface(X, Y, ZZ, color="#3A7BD5", alpha=0.28, linewidth=0, shade=False,
-                           antialiased=True, zorder=Z)
-    surf.set_zorder(Z)
-
-    # Camera-facing vertical face (front): baseline, profile curve, arrows.
-    yf = y_front
-    ax.plot([x0, x0], [yf, yf], [z_bed, z_top], color=col, lw=1.2, zorder=Z + 1)
-    zc = np.linspace(z_bed, z_top, 80)
-    ax.plot([tip_x(z, yf) for z in zc], np.full_like(zc, yf), zc, color=col, lw=1.8, zorder=Z + 1)
-    for f in np.linspace(0.10, 0.97, 6):
-        z = z_bed + f * h
-        xe = tip_x(z, yf)
-        if xe - x0 > 0.03:
-            a = _Arrow3D.make((x0, yf, z), (xe, yf, z), col)
-            a.set_zorder(Z + 2)
-            ax.add_artist(a)
-    # Back vertical edge curve to show the surface extent.
-    yb = y_back
-    ax.plot([tip_x(z, yb) for z in zc], np.full_like(zc, yb), zc, color=col, lw=1.0, alpha=0.7, zorder=Z + 1)
-
-    # Top water surface: profile curve across y and arrows pointing +x.
-    zt = z_top
-    half_top = np.sqrt(max(R * R - (x0 - cx) ** 2, 0.0)) * 0.98
-    ytop = np.linspace(cy - half_top, cy + half_top, 60)
-    xt = np.array([x0 + (tip_x(zt, y) - x0) * np.sqrt(max(1.0 - ((y - cy) / R) ** 2, 0.0)) if banks
-                   else tip_x(zt, y) for y in ytop])
-    if not banks:
-        # keep the curve inside the cylinder: chord at x = xt
-        pass
-    ax.plot(np.full_like(ytop, x0), ytop, np.full_like(ytop, zt), color=col, lw=1.2, zorder=Z + 1)
-    ax.plot(xt, ytop, np.full_like(ytop, zt), color=col, lw=1.8, zorder=Z + 1)
-    for y in np.linspace(cy - 0.45 * R, cy + 0.45 * R, 4):
-        k = int(np.argmin(np.abs(ytop - y)))
-        if xt[k] - x0 > 0.03:
-            a = _Arrow3D.make((x0, ytop[k], zt), (xt[k], ytop[k], zt), col)
-            a.set_zorder(Z + 2)
-            ax.add_artist(a)
-    ax.text2D(0.80, 0.86, r"Flow $u(z)$", transform=ax.transAxes, color=col, fontsize=9.5,
-              fontweight="semibold", ha="left", va="bottom", zorder=Z + 3)
 
 
 def _draw_core_3d(ax, frame, *, radius_mm, view_height_mm, grain_names=None, slice_z_mm=None,
@@ -1973,3 +1705,73 @@ def _draw_core_horizontal(ax, frame, *, radius_mm, slice_z_mm, grain_names=None,
     phi = float(np.clip(1.0 - solid / (np.pi * R * R), 0.0, 1.0))
     ax.set_title(f"Horizontal section (x\u2013y), z = {slice_z_mm:.2f} mm", fontsize=12, pad=4)
     return phi
+
+
+def _stage_weighted_indices(frames, max_frames, stage_weights=None,
+                            trim_settling_idle=False, settling_idle_tail_frac=0.15):
+    """Select up to max_frames indices paced proportionally to stage_weights."""
+    n = len(frames)
+    if n == 0:
+        return []
+    if max_frames is None or max_frames >= n:
+        return list(range(n))
+    if not stage_weights:
+        return [int(round(i * (n - 1) / max(max_frames - 1, 1))) for i in range(max_frames)]
+    # Group contiguous frame indices by stage
+    groups = []
+    for i, fr in enumerate(frames):
+        st = fr.get("stage", "settling") if isinstance(fr, dict) else "settling"
+        if not groups or groups[-1][0] != st:
+            groups.append((st, [i]))
+        else:
+            groups[-1][1].append(i)
+    weights = [float(stage_weights.get(st, 1.0)) for st, _ in groups]
+    wsum = sum(weights) or 1.0
+    raw_counts = [max_frames * w / wsum for w in weights]
+    counts = [max(1, int(round(c))) for c in raw_counts]
+    while sum(counts) > max_frames:
+        idx_max = max(range(len(counts)), key=lambda k: counts[k])
+        if counts[idx_max] > 1:
+            counts[idx_max] -= 1
+        else:
+            break
+    while sum(counts) < max_frames:
+        idx_min = max(range(len(counts)), key=lambda k: raw_counts[k] - counts[k])
+        counts[idx_min] += 1
+    out = []
+    for (st, idxs), cnt in zip(groups, counts):
+        m = len(idxs)
+        if cnt >= m:
+            out.extend(idxs)
+        elif cnt == 1:
+            out.append(idxs[0])
+        else:
+            for k in range(cnt):
+                out.append(idxs[int(round(k * (m - 1) / (cnt - 1)))])
+    if out:
+        out[0] = 0
+        out[-1] = n - 1
+    return out
+
+
+def flow_profile_velocity(z, z_bed, z_top, avg_velocity_mps, exponent=1.0 / 7.0, lateral_factor=1.0):
+    """Power-law boundary-layer velocity profile normalized to avg_velocity_mps over [z_bed, z_top]."""
+    z_arr = np.asarray(z, dtype=float)
+    span = float(z_top) - float(z_bed)
+    if span <= 0.0:
+        return np.zeros_like(z_arr)
+    xi = np.clip((z_arr - float(z_bed)) / span, 0.0, 1.0)
+    u = ((1.0 + float(exponent)) * float(avg_velocity_mps) * (xi ** float(exponent))) * np.asarray(lateral_factor, dtype=float)
+    return np.where(z_arr < float(z_bed), 0.0, u)
+
+
+def lateral_drag_factor(lateral_pos, half_width, lateral_drag="open"):
+    """Lateral drag velocity multiplier across channel width [-half_width, +half_width]."""
+    y = np.asarray(lateral_pos, dtype=float)
+    if lateral_drag == "open":
+        return np.ones_like(y)
+    if lateral_drag in ("banks", "walls"):
+        hw = max(float(half_width), 1e-12)
+        u = np.clip(np.abs(y) / hw, 0.0, 1.0)
+        return np.maximum(0.0, 1.0 - u * u)
+    raise ValueError(f"Unknown lateral_drag={lateral_drag!r}; expected 'open', 'banks', or 'walls'")

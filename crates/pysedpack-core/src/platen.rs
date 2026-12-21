@@ -257,13 +257,19 @@ impl<R: Real> CompactionPlaten<R> {
             PlatenMode::StrainRate { strain_rate } => strain_rate * sample_height.max(0.0),
         };
 
+        let stress_ref = match self.mode {
+            PlatenMode::StressServo { target_stress, .. } => {
+                self.last_stress.max(0.05 * target_stress.abs())
+            }
+            _ => self.last_stress,
+        };
         let mut inertial = 0.0;
-        if self.last_stress > 0.0
+        if stress_ref > 0.0
             && sample_height > 0.0
             && mean_diameter > 0.0
             && grain_density > 0.0
         {
-            let coeff = (mean_diameter / sample_height) * (grain_density / self.last_stress).sqrt();
+            let coeff = (mean_diameter / sample_height) * (grain_density / stress_ref).sqrt();
             let raw_i = v_n.abs() * coeff;
             if self.max_inertial_number > 0.0 && raw_i > self.max_inertial_number {
                 v_n *= self.max_inertial_number / raw_i;

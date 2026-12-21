@@ -1278,10 +1278,41 @@ impl<R: Real> PolyhedronSystem<R> {
         acc[5] -= 0.5 * (f[0] * l[1] + f[1] * l[0]);
     }
 
+    #[inline]
+    fn pair_yield_stress(material_plastic: &[(R, R)], mat_a: u16, mat_b: u16, stiffness_scale: R) -> R {
+        let ya = material_plastic.get(mat_a as usize).map(|p| p.0).unwrap_or(R::ZERO);
+        let yb = material_plastic.get(mat_b as usize).map(|p| p.0).unwrap_or(R::ZERO);
+        let y = if ya > R::ZERO && yb > R::ZERO {
+            ya.min(yb)
+        } else if ya > R::ZERO {
+            ya
+        } else {
+            yb
+        };
+        y * stiffness_scale
+    }
+
+    #[inline]
+    fn hertz_or_plastic_normal(e_eff: R, r_eff: R, overlap: R, yield_stress: R) -> R {
+        let sqrt_rd = (r_eff * overlap).sqrt();
+        let f_el = R::from_f64(4.0 / 3.0) * e_eff * sqrt_rd * overlap;
+        if yield_stress > R::ZERO && e_eff > R::ZERO {
+            let ratio = (R::PI * yield_stress) / (R::TWO * e_eff);
+            let delta_y = r_eff * ratio * ratio;
+            if overlap > delta_y {
+                let f_y = R::from_f64(4.0 / 3.0) * e_eff * (r_eff * delta_y).sqrt() * delta_y;
+                let f_pl = f_y + R::PI * yield_stress * r_eff * (overlap - delta_y);
+                return f_pl.min(f_el);
+            }
+        }
+        f_el
+    }
+
     fn apply_wall_contact(
         body: &mut SpheroPolyhedron<R>,
         mat: &Material<R>,
         stiffness_scale: R,
+        yield_stress: R,
         wall_normal: [R; 3],
         wall_vel: [R; 3],
         penetration: R,
@@ -1312,7 +1343,8 @@ impl<R: Real> PolyhedronSystem<R> {
         let sqrt_rd = (r_eff * penetration).sqrt();
         let k_n = R::TWO * e_wall * sqrt_rd;
         let c_n = R::from_f64(2.0 * (5.0 / 6.0_f64).sqrt()) * beta * (k_n * m_eff).sqrt();
-        let f_n = (R::from_f64(4.0 / 3.0) * e_wall * sqrt_rd * penetration - c_n * v_n).max(R::ZERO);
+        let f_el = Self::hertz_or_plastic_normal(e_wall, r_eff, penetration, yield_stress);
+        let f_n = (f_el - c_n * v_n).max(R::ZERO);
 
         // Simple Coulomb + viscous tangential friction at wall
         let v_t_mag = v_norm(v_t);
@@ -1447,7 +1479,9 @@ impl<R: Real> PolyhedronSystem<R> {
                 let sqrt_rd = (r_eff * contact.overlap).sqrt();
                 let k_n = R::TWO * e_eff * sqrt_rd;
                 let c_n = R::from_f64(2.0 * (5.0 / 6.0_f64).sqrt()) * beta * (k_n * m_eff).sqrt();
-                let f_n = (R::from_f64(4.0 / 3.0) * e_eff * sqrt_rd * contact.overlap - c_n * v_n).max(R::ZERO);
+                let y_eff = Self::pair_yield_stress(&world.material_plastic, world.mat_id[s], self.bodies[k].mat_id, world.stiffness_scale);
+                let f_el = Self::hertz_or_plastic_normal(e_eff, r_eff, contact.overlap, y_eff);
+                let f_n = (f_el - c_n * v_n).max(R::ZERO);
                 let key = (k, s);
                 let xi_prev = *self.sphere_history.get(&key).unwrap_or(&[R::ZERO; 3]);
                 let xi_proj = v_sub(xi_prev, v_scale(n, v_dot(xi_prev, n)));
@@ -1483,6 +1517,7 @@ impl<R: Real> PolyhedronSystem<R> {
         &mut self,
         container: &ContainerShape<R>,
         materials: &[Material<R>],
+        material_plastic: &[(R, R)],
         gravity: [R; 3],
         stiffness_scale: R,
         platen_z: Option<f64>,
@@ -1577,7 +1612,7 @@ impl<R: Real> PolyhedronSystem<R> {
                         let p_bot = b.support_world([R::ZERO, -R::ONE, R::ZERO]);
                         if p_bot[1] < R::ZERO {
                             let _ = Self::apply_wall_contact(
-                                b, &mat, stiffness_scale,
+                                b, &mat, stiffness_scale, Self::pair_yield_stress(material_plastic, b.mat_id, b.mat_id, stiffness_scale),
                                 [R::ZERO, R::ONE, R::ZERO], [R::ZERO; 3],
                                 -p_bot[1], p_bot, dt, &mut max_ov_ratio,
                             );
@@ -1586,7 +1621,7 @@ impl<R: Real> PolyhedronSystem<R> {
                             let p_xm = b.support_world([-R::ONE, R::ZERO, R::ZERO]);
                             if p_xm[0] < R::ZERO {
                                 let _ = Self::apply_wall_contact(
-                                    b, &mat, stiffness_scale,
+                                    b, &mat, stiffness_scale, Self::pair_yield_stress(material_plastic, b.mat_id, b.mat_id, stiffness_scale),
                                     [R::ONE, R::ZERO, R::ZERO], [R::ZERO; 3],
                                     -p_xm[0], p_xm, dt, &mut max_ov_ratio,
                                 );
@@ -1594,7 +1629,7 @@ impl<R: Real> PolyhedronSystem<R> {
                             let p_xp = b.support_world([R::ONE, R::ZERO, R::ZERO]);
                             if p_xp[0] > width {
                                 let _ = Self::apply_wall_contact(
-                                    b, &mat, stiffness_scale,
+                                    b, &mat, stiffness_scale, Self::pair_yield_stress(material_plastic, b.mat_id, b.mat_id, stiffness_scale),
                                     [-R::ONE, R::ZERO, R::ZERO], [R::ZERO; 3],
                                     p_xp[0] - width, p_xp, dt, &mut max_ov_ratio,
                                 );
@@ -1605,7 +1640,7 @@ impl<R: Real> PolyhedronSystem<R> {
                             let p_top = b.support_world([R::ZERO, R::ONE, R::ZERO]);
                             if p_top[1] > pz_r {
                                 platen_f_acc = platen_f_acc + Self::apply_wall_contact(
-                                    b, &mat, stiffness_scale,
+                                    b, &mat, stiffness_scale, Self::pair_yield_stress(material_plastic, b.mat_id, b.mat_id, stiffness_scale),
                                     [R::ZERO, -R::ONE, R::ZERO], [R::ZERO, platen_vz, R::ZERO],
                                     p_top[1] - pz_r, p_top, dt, &mut max_ov_ratio,
                                 );
@@ -1616,7 +1651,7 @@ impl<R: Real> PolyhedronSystem<R> {
                         let p_bot = b.support_world([R::ZERO, R::ZERO, -R::ONE]);
                         if p_bot[2] < R::ZERO {
                             let _ = Self::apply_wall_contact(
-                                b, &mat, stiffness_scale,
+                                b, &mat, stiffness_scale, Self::pair_yield_stress(material_plastic, b.mat_id, b.mat_id, stiffness_scale),
                                 [R::ZERO, R::ZERO, R::ONE], [R::ZERO; 3],
                                 -p_bot[2], p_bot, dt, &mut max_ov_ratio,
                             );
@@ -1625,7 +1660,7 @@ impl<R: Real> PolyhedronSystem<R> {
                             let p_xm = b.support_world([-R::ONE, R::ZERO, R::ZERO]);
                             if p_xm[0] < R::ZERO {
                                 let _ = Self::apply_wall_contact(
-                                    b, &mat, stiffness_scale,
+                                    b, &mat, stiffness_scale, Self::pair_yield_stress(material_plastic, b.mat_id, b.mat_id, stiffness_scale),
                                     [R::ONE, R::ZERO, R::ZERO], [R::ZERO; 3],
                                     -p_xm[0], p_xm, dt, &mut max_ov_ratio,
                                 );
@@ -1633,7 +1668,7 @@ impl<R: Real> PolyhedronSystem<R> {
                             let p_xp = b.support_world([R::ONE, R::ZERO, R::ZERO]);
                             if p_xp[0] > width {
                                 let _ = Self::apply_wall_contact(
-                                    b, &mat, stiffness_scale,
+                                    b, &mat, stiffness_scale, Self::pair_yield_stress(material_plastic, b.mat_id, b.mat_id, stiffness_scale),
                                     [-R::ONE, R::ZERO, R::ZERO], [R::ZERO; 3],
                                     p_xp[0] - width, p_xp, dt, &mut max_ov_ratio,
                                 );
@@ -1641,7 +1676,7 @@ impl<R: Real> PolyhedronSystem<R> {
                             let p_ym = b.support_world([R::ZERO, -R::ONE, R::ZERO]);
                             if p_ym[1] < R::ZERO {
                                 let _ = Self::apply_wall_contact(
-                                    b, &mat, stiffness_scale,
+                                    b, &mat, stiffness_scale, Self::pair_yield_stress(material_plastic, b.mat_id, b.mat_id, stiffness_scale),
                                     [R::ZERO, R::ONE, R::ZERO], [R::ZERO; 3],
                                     -p_ym[1], p_ym, dt, &mut max_ov_ratio,
                                 );
@@ -1649,7 +1684,7 @@ impl<R: Real> PolyhedronSystem<R> {
                             let p_yp = b.support_world([R::ZERO, R::ONE, R::ZERO]);
                             if p_yp[1] > depth {
                                 let _ = Self::apply_wall_contact(
-                                    b, &mat, stiffness_scale,
+                                    b, &mat, stiffness_scale, Self::pair_yield_stress(material_plastic, b.mat_id, b.mat_id, stiffness_scale),
                                     [R::ZERO, -R::ONE, R::ZERO], [R::ZERO; 3],
                                     p_yp[1] - depth, p_yp, dt, &mut max_ov_ratio,
                                 );
@@ -1660,7 +1695,7 @@ impl<R: Real> PolyhedronSystem<R> {
                             let p_top = b.support_world([R::ZERO, R::ZERO, R::ONE]);
                             if p_top[2] > pz_r {
                                 platen_f_acc = platen_f_acc + Self::apply_wall_contact(
-                                    b, &mat, stiffness_scale,
+                                    b, &mat, stiffness_scale, Self::pair_yield_stress(material_plastic, b.mat_id, b.mat_id, stiffness_scale),
                                     [R::ZERO, R::ZERO, -R::ONE], [R::ZERO, R::ZERO, platen_vz],
                                     p_top[2] - pz_r, p_top, dt, &mut max_ov_ratio,
                                 );
@@ -1669,7 +1704,7 @@ impl<R: Real> PolyhedronSystem<R> {
                             let p_top = b.support_world([R::ZERO, R::ZERO, R::ONE]);
                             if p_top[2] > height {
                                 let _ = Self::apply_wall_contact(
-                                    b, &mat, stiffness_scale,
+                                    b, &mat, stiffness_scale, Self::pair_yield_stress(material_plastic, b.mat_id, b.mat_id, stiffness_scale),
                                     [R::ZERO, R::ZERO, -R::ONE], [R::ZERO; 3],
                                     p_top[2] - height, p_top, dt, &mut max_ov_ratio,
                                 );
@@ -1685,7 +1720,7 @@ impl<R: Real> PolyhedronSystem<R> {
                     let p_bot = b.support_world([R::ZERO, R::ZERO, -R::ONE]);
                     if p_bot[2] < R::ZERO {
                         let _ = Self::apply_wall_contact(
-                            b, &mat, stiffness_scale,
+                            b, &mat, stiffness_scale, Self::pair_yield_stress(material_plastic, b.mat_id, b.mat_id, stiffness_scale),
                             [R::ZERO, R::ZERO, R::ONE], [R::ZERO; 3],
                             -p_bot[2], p_bot, dt, &mut max_ov_ratio,
                         );
@@ -1712,7 +1747,7 @@ impl<R: Real> PolyhedronSystem<R> {
                     }
                     if worst_pen > R::ZERO {
                         let _ = Self::apply_wall_contact(
-                            b, &mat, stiffness_scale,
+                            b, &mat, stiffness_scale, Self::pair_yield_stress(material_plastic, b.mat_id, b.mat_id, stiffness_scale),
                             worst_n, [R::ZERO; 3],
                             worst_pen, worst_pt, dt, &mut max_ov_ratio,
                         );
@@ -1722,7 +1757,7 @@ impl<R: Real> PolyhedronSystem<R> {
                         let p_top = b.support_world([R::ZERO, R::ZERO, R::ONE]);
                         if p_top[2] > pz_r {
                             platen_f_acc = platen_f_acc + Self::apply_wall_contact(
-                                b, &mat, stiffness_scale,
+                                b, &mat, stiffness_scale, Self::pair_yield_stress(material_plastic, b.mat_id, b.mat_id, stiffness_scale),
                                 [R::ZERO, R::ZERO, -R::ONE], [R::ZERO, R::ZERO, platen_vz],
                                 p_top[2] - pz_r, p_top, dt, &mut max_ov_ratio,
                             );
@@ -1796,8 +1831,9 @@ impl<R: Real> PolyhedronSystem<R> {
                 let sqrt_rd = (r_eff * contact.overlap).sqrt();
                 let k_n = R::TWO * e_eff * sqrt_rd;
                 let c_n = R::from_f64(2.0 * (5.0 / 6.0_f64).sqrt()) * beta * (k_n * m_eff).sqrt();
-                let f_n = (R::from_f64(4.0 / 3.0) * e_eff * sqrt_rd * contact.overlap - c_n * v_n)
-                    .max(R::ZERO);
+                let y_eff = Self::pair_yield_stress(material_plastic, self.bodies[i].mat_id, self.bodies[j].mat_id, stiffness_scale);
+                let f_el = Self::hertz_or_plastic_normal(e_eff, r_eff, contact.overlap, y_eff);
+                let f_n = (f_el - c_n * v_n).max(R::ZERO);
 
                 // Persistent tangential spring history
                 let xi_prev = *self.pair_history.get(&(i, j)).unwrap_or(&[R::ZERO; 3]);
@@ -1948,7 +1984,7 @@ mod tests {
         };
         let dt = 0.002;
         for _ in 0..1500 {
-            sys.step(&box_c, &[mat], [0.0, 0.0, -9.81], 1.0, None, 0.0, dt);
+            sys.step(&box_c, &[mat], &[], [0.0, 0.0, -9.81], 1.0, None, 0.0, dt);
         }
         assert!(sys.bodies[0].pos[2] > 0.1 && sys.bodies[0].pos[2] < 1.0);
         assert!(sys.kinetic_energy() < 0.5);
@@ -1976,7 +2012,7 @@ mod tests {
         let p0 = sys.bodies[0].vel[0] / sys.bodies[0].inv_mass
             + sys.bodies[1].vel[0] / sys.bodies[1].inv_mass;
         for _ in 0..200 {
-            sys.step(&box_c, &[mat], [0.0, 0.0, 0.0], 1.0, None, 0.0, 0.002);
+            sys.step(&box_c, &[mat], &[], [0.0, 0.0, 0.0], 1.0, None, 0.0, 0.002);
         }
         let p1 = sys.bodies[0].vel[0] / sys.bodies[0].inv_mass
             + sys.bodies[1].vel[0] / sys.bodies[1].inv_mass;

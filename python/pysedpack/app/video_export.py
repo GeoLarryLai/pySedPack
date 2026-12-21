@@ -13,6 +13,8 @@ import zipfile
 
 import numpy as np
 
+from ..deformation import BENT_PLATE_FACES, slice_bent_plate_2d
+
 from ..timeline import TimelineCancelled
 
 RESOLUTION_MAP: dict[str, tuple[int, int]] = {
@@ -310,6 +312,41 @@ def _draw_box_wireframe(ax: Any, w: float, d: float, h: float, color: str, is_cy
         ax.plot([xa, xb], [ya, yb], [za, zb], color=color, lw=0.9, alpha=0.65)
 
 
+
+def _poly_slice_polygon(v_mm: np.ndarray, ax_idx: int, slice_val: float, u_idx: int, v_idx: int) -> np.ndarray | None:
+    """Intersect a convex polyhedron's vertices (mm) with axis-aligned plane; return ordered 2D (u, v) polygon."""
+    if v_mm.shape[0] < 4:
+        return None
+    d = v_mm[:, ax_idx] - slice_val
+    if float(np.min(d)) > 0.0 or float(np.max(d)) < 0.0:
+        return None
+    pts: list[tuple[float, float]] = []
+    # Intersect all vertex pairs crossing the plane (fast for <=24 vertices)
+    n = v_mm.shape[0]
+    for i in range(n):
+        di = float(d[i])
+        if abs(di) < 1e-9:
+            pts.append((float(v_mm[i, u_idx]), float(v_mm[i, v_idx])))
+        for j in range(i + 1, n):
+            dj = float(d[j])
+            if (di < 0.0 and dj > 0.0) or (di > 0.0 and dj < 0.0):
+                t = -di / (dj - di)
+                pu = float(v_mm[i, u_idx] + t * (v_mm[j, u_idx] - v_mm[i, u_idx]))
+                pv = float(v_mm[i, v_idx] + t * (v_mm[j, v_idx] - v_mm[i, v_idx]))
+                pts.append((pu, pv))
+    if len(pts) < 3:
+        return None
+    arr = np.asarray(pts, dtype=np.float64)
+    try:
+        from scipy.spatial import ConvexHull
+        hull = ConvexHull(arr)
+        return arr[hull.vertices]
+    except Exception:
+        c = arr.mean(axis=0)
+        ang = np.arctan2(arr[:, 1] - c[1], arr[:, 0] - c[0])
+        return arr[np.argsort(ang)]
+
+
 def _draw_3d_panel(
     ax: Any,
     frame: dict[str, Any],
@@ -346,7 +383,82 @@ def _draw_3d_panel(
     pos_mm = _wrap_periodic(pos_m * 1e3, w, d, periodic)
     rad_mm = rad_m * 1e3
 
-    if pos_mm.shape[0] > 0:
+    poly = frame.get("polyhedra")
+    drew_poly = False
+    if poly is not None and len(poly.get("centers_m", [])) > 0:
+        try:
+            from mpl_toolkits.mplot3d.art3d import Poly3DCollection
+            from scipy.spatial import ConvexHull
+
+            p_centers = np.asarray(poly["centers_m"], dtype=np.float64).reshape(-1, 3) * 1e3
+            p_verts = np.asarray(poly["vertices_m"], dtype=np.float64).reshape(-1, 3) * 1e3
+            p_offs = np.asarray(poly["offsets"], dtype=np.int64)
+            p_eqr = np.asarray(poly["eq_radii_m"], dtype=np.float64) * 1e3
+            p_mats = np.asarray(poly["mat_ids"], dtype=np.int32)
+            p_wrapped = _wrap_periodic(p_centers, w, d, periodic)
+            p_cols = _grain_colors(p_wrapped, p_eqr, p_mats, opts.color_by, r_range, h, cmap_size, cmap_elev)
+
+            all_faces = []
+            face_cols = []
+            for j in range(len(p_centers)):
+                vj = p_verts[p_offs[j]:p_offs[j + 1]]
+                if vj.shape[0] < 4:
+                    continue
+                shift = p_wrapped[j] - p_centers[j]
+                vj_w = vj + shift
+                try:
+                    hull = ConvexHull(vj_w)
+                except Exception:
+                    continue
+                col_j = p_cols[j]
+                for simp in hull.simplices:
+                    all_faces.append(vj_w[simp])
+                    face_cols.append(col_j)
+            if all_faces:
+                coll = Poly3DCollection(
+                    all_faces,
+                    facecolors=face_cols,
+                    edgecolors=tokens["edge"],
+                    linewidths=0.25,
+                    alpha=0.96,
+                )
+                ax.add_collection3d(coll)
+                drew_poly = True
+        except Exception:
+            drew_poly = False
+
+    bent = frame.get("bent_plates")
+    drew_bent = False
+    if bent is not None and len(bent.get("mat_ids", [])) > 0:
+        try:
+            from mpl_toolkits.mplot3d.art3d import Poly3DCollection
+
+            bp_v = np.asarray(bent["vertices_m"], dtype=np.float64) * 1e3
+            bp_m = np.asarray(bent["mat_ids"], dtype=np.int32)
+            bp_faces = []
+            bp_cols = []
+            tri_idx = np.asarray(BENT_PLATE_FACES, dtype=np.int64).reshape(-1, 3)
+            for bi in range(bp_v.shape[0]):
+                col_b = MAT_PALETTE[int(bp_m[bi]) % len(MAT_PALETTE)]
+                vb = bp_v[bi]
+                for tri in tri_idx:
+                    bp_faces.append(vb[tri])
+                    bp_cols.append(col_b)
+            if bp_faces:
+                ax.add_collection3d(
+                    Poly3DCollection(
+                        bp_faces,
+                        facecolors=bp_cols,
+                        edgecolors=tokens["edge"],
+                        linewidths=0.18,
+                        alpha=0.96,
+                    )
+                )
+                drew_bent = True
+        except Exception:
+            drew_bent = False
+
+    if not drew_poly and not drew_bent and pos_mm.shape[0] > 0:
         colors = _grain_colors(pos_mm, rad_mm, mat_ids, opts.color_by, r_range, h, cmap_size, cmap_elev)
         # Scale marker area nicely to viewport height & grain radius
         px_per_mm = (px_height * 0.58) / max(h, w, d, 1.0)
@@ -455,7 +567,7 @@ def _draw_2d_slice_panel(
     cmap_size: Any,
     cmap_elev: Any,
 ) -> None:
-    from matplotlib.patches import Circle
+    from matplotlib.patches import Circle, Polygon
     from matplotlib.collections import PatchCollection
 
     w, d, h = container_mm
@@ -484,7 +596,48 @@ def _draw_2d_slice_panel(
 
     patches = []
     facecolors = []
-    if pos_mm.shape[0] > 0:
+    poly = frame.get("polyhedra")
+    drew_poly_2d = False
+    if poly is not None and len(poly.get("centers_m", [])) > 0:
+        p_centers = np.asarray(poly["centers_m"], dtype=np.float64).reshape(-1, 3) * 1e3
+        p_verts = np.asarray(poly["vertices_m"], dtype=np.float64).reshape(-1, 3) * 1e3
+        p_offs = np.asarray(poly["offsets"], dtype=np.int64)
+        p_eqr = np.asarray(poly["eq_radii_m"], dtype=np.float64) * 1e3
+        p_mats = np.asarray(poly["mat_ids"], dtype=np.int32)
+        p_wrapped = _wrap_periodic(p_centers, w, d, periodic)
+        p_cols = _grain_colors(p_wrapped, p_eqr, p_mats, opts.color_by, r_range, h, cmap_size, cmap_elev)
+        ax_idx = {"x": 0, "y": 1, "z": 2}[ax_name]
+        u_idx = 1 if ax_name == "x" else 0
+        v_idx = 1 if ax_name == "z" else 2
+        for j in range(len(p_centers)):
+            vj = p_verts[p_offs[j]:p_offs[j + 1]]
+            if vj.shape[0] < 4:
+                continue
+            vj_w = vj + (p_wrapped[j] - p_centers[j])
+            poly_2d = _poly_slice_polygon(vj_w, ax_idx, slice_pos, u_idx, v_idx)
+            if poly_2d is not None and poly_2d.shape[0] >= 3:
+                patches.append(Polygon(poly_2d, closed=True))
+                facecolors.append(p_cols[j])
+        drew_poly_2d = True
+
+    bent = frame.get("bent_plates")
+    bent_patches = []
+    bent_colors = []
+    drew_bent_2d = False
+    if bent is not None and len(bent.get("mat_ids", [])) > 0:
+        bp_v = np.asarray(bent["vertices_m"], dtype=np.float64) * 1e3
+        bp_m = np.asarray(bent["mat_ids"], dtype=np.int32)
+        ax_idx = {"x": 0, "y": 1, "z": 2}[ax_name]
+        u_idx = 1 if ax_name == "x" else 0
+        v_idx = 1 if ax_name == "z" else 2
+        for bi in range(bp_v.shape[0]):
+            col_b = MAT_PALETTE[int(bp_m[bi]) % len(MAT_PALETTE)]
+            for seg_poly in slice_bent_plate_2d(bp_v[bi], ax_idx, slice_pos, u_idx, v_idx):
+                bent_patches.append(Polygon(seg_poly, closed=True))
+                bent_colors.append(col_b)
+        drew_bent_2d = True
+
+    if not drew_poly_2d and not drew_bent_2d and pos_mm.shape[0] > 0:
         all_cols = _grain_colors(pos_mm, rad_mm, mat_ids, opts.color_by, r_range, h, cmap_size, cmap_elev)
         for i in range(pos_mm.shape[0]):
             x, y, z = pos_mm[i]
@@ -503,6 +656,9 @@ def _draw_2d_slice_panel(
     if patches:
         pc = PatchCollection(patches, facecolors=facecolors, edgecolors=tokens["edge"], linewidths=0.65)
         ax.add_collection(pc)
+    if bent_patches:
+        bpc = PatchCollection(bent_patches, facecolors=bent_colors, edgecolors=bent_colors, linewidths=0.35)
+        ax.add_collection(bpc)
 
     if opts.show_scale_bar:
         bar_mm = 1.0 if span_u >= 2.0 else 0.5
@@ -531,9 +687,9 @@ def _draw_plots_panel(
 ) -> None:
     ax.set_facecolor(tokens["panel_bg"])
     times = np.array([float(f.get("timeline_t_s", f.get("time_s", 0.0))) for f in frames], dtype=np.float64)
-    poro = np.array([float(f.get("porosity", np.nan)) for f in frames], dtype=np.float64)
+    poro = np.array([float(f["porosity"]) if f.get("porosity") is not None else np.nan for f in frames], dtype=np.float64)
     stress = np.array([float(f.get("stress_mpa", 0.0)) for f in frames], dtype=np.float64)
-    bed_h = np.array([float(f.get("bed_height_mm", 0.0)) for f in frames], dtype=np.float64)
+    bed_h = np.array([float(f["bed_height_mm"]) if f.get("bed_height_mm") is not None else np.nan for f in frames], dtype=np.float64)
 
     t_max = max(float(times[-1]) if times.size else 0.3, 1e-3)
     # Shaded stage bands from timeline config
@@ -565,8 +721,12 @@ def _draw_plots_panel(
     ax.legend(loc="upper right", fontsize=7, frameon=True, facecolor=tokens["panel_bg"], edgecolor=tokens["grid"], labelcolor=tokens["ink"])
 
     mf = frames[frame_idx]
+    phi_v = mf.get("porosity")
+    bed_v = mf.get("bed_height_mm")
+    phi_s = f"{float(phi_v):.2f}" if (phi_v is not None and np.isfinite(float(phi_v))) else "—"
+    bed_s = f"{float(bed_v):.2f} mm" if (bed_v is not None and np.isfinite(float(bed_v))) else "—"
     ax.set_title(
-        f"Monitoring  φ={float(mf.get('porosity', 0.0)):.2f} · σ={float(mf.get('stress_mpa', 0.0)):.1f} MPa · h={float(mf.get('bed_height_mm', 0.0)):.2f} mm",
+        f"Monitoring  φ={phi_s} · σ={float(mf.get('stress_mpa', 0.0)):.1f} MPa · h={bed_s}",
         fontsize=8.2,
         color=tokens["ink"],
         pad=4,

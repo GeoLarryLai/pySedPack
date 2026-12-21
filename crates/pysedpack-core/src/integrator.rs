@@ -267,7 +267,11 @@ impl<R: Real> SimEngine<R> {
                 if self.world.fluid.enabled && !self.fluid_field.as_ref().is_some_and(|f| f.enabled) {
                     let rho_f = self.world.fluid.density;
                     let r = self.world.radius[i];
-                    let d = R::TWO * r;
+                    let mut d = R::TWO * r;
+                    if !self.bonds.bonds.is_empty() && self.bonds.mode == crate::bonds::DuctileMode::Bonded {
+                        // Bonded cluster sub-spheres settle at the cluster's hydrodynamic equivalent diameter
+                        d = d * R::from_f64(3.0);
+                    }
                     let vol = four_thirds_pi * r * r * r;
 
                     // Buoyancy force: -rho_f * vol * g_world (even for clump sub-spheres).
@@ -330,7 +334,8 @@ impl<R: Real> SimEngine<R> {
         if let Some(ref ff) = self.fluid_field {
             if ff.enabled {
                 let phi = self.compute_porosity().clamp(0.2, 1.0);
-                ff.apply_fluid_forces(&mut self.world, phi);
+                let dm = if !self.bonds.bonds.is_empty() && self.bonds.mode == crate::bonds::DuctileMode::Bonded { 3.0 } else { 1.0 };
+                ff.apply_fluid_forces_with_drag_mult(&mut self.world, phi, dm);
             }
         }
 
@@ -440,12 +445,22 @@ impl<R: Real> SimEngine<R> {
         }
         let (_, container_h) = self.container_area_and_height();
         if let Some(ref mut platen) = self.compaction_platen {
-            let h = container_h;
-            let mean_d = if n > 0 {
-                2.0 * self.world.radius.iter().map(|r| r.to_f64()).sum::<f64>() / (n as f64)
-            } else {
-                1.0
-            };
+            let mut d_sum = 0.0_f64;
+            let mut d_cnt = 0usize;
+            for i in 0..n {
+                if self.world.active[i] != 0 {
+                    d_sum += 2.0 * self.world.radius[i].to_f64();
+                    d_cnt += 1;
+                }
+            }
+            for b in &self.polyhedra.bodies {
+                if b.active {
+                    d_sum += 2.0 * b.eq_radius.to_f64();
+                    d_cnt += 1;
+                }
+            }
+            let mean_d = if d_cnt > 0 { d_sum / (d_cnt as f64) } else { 1.0 };
+            let h = platen.offset.clamp(mean_d, container_h.max(mean_d));
             let rho = self.world.materials.first().map_or(1.0, |m| m.density.to_f64());
             // Include the polyhedra reaction on the platen from the previous step in the servo stress.
             if platen.area > 0.0 && !self.polyhedra.is_empty() {
@@ -501,6 +516,7 @@ impl<R: Real> SimEngine<R> {
             self.polyhedra.step(
                 &self.world.container,
                 &self.world.materials,
+                &self.world.material_plastic,
                 self.world.gravity,
                 self.world.stiffness_scale,
                 self.world.platen_z,
@@ -638,12 +654,22 @@ impl<R: Real> SimEngine<R> {
         let damp_clamped = vel_damping.clamp(R::ZERO, R::ONE);
         let damp_factor = R::ONE - damp_clamped;
         let apply_damping = damp_clamped > R::ZERO;
-        let three = R::from_f64(3.0);
+
+        let start_f64 = start_scale.to_f64();
+        let target_f64 = target_scale.to_f64();
+        let use_log = start_f64 > 0.0 && target_f64 > 0.0;
+        let log_a = if use_log { start_f64.ln() } else { 0.0 };
+        let log_b = if use_log { target_f64.ln() } else { 0.0 };
 
         for s in 1..=n_steps {
-            let u = R::from_f64(s as f64 / n_steps as f64);
-            let smooth = u * u * (three - R::TWO * u);
-            self.world.stiffness_scale = start_scale + (target_scale - start_scale) * smooth;
+            let u = s as f64 / n_steps as f64;
+            let smooth = u * u * (3.0 - 2.0 * u);
+            let scale_f64 = if use_log {
+                (log_a + smooth * (log_b - log_a)).exp()
+            } else {
+                start_f64 + (target_f64 - start_f64) * smooth
+            };
+            self.world.stiffness_scale = R::from_f64(scale_f64);
 
             self.step_once(dt);
 
@@ -663,6 +689,19 @@ impl<R: Real> SimEngine<R> {
                         self.world.omega[i][1] = self.world.omega[i][1] * damp_factor;
                         self.world.omega[i][2] = self.world.omega[i][2] * damp_factor;
                     }
+                }
+                for b in &mut self.polyhedra.bodies {
+                    if !b.active {
+                        continue;
+                    }
+                    if b.inv_mass > R::ZERO {
+                        b.vel[0] = b.vel[0] * damp_factor;
+                        b.vel[1] = b.vel[1] * damp_factor;
+                        b.vel[2] = b.vel[2] * damp_factor;
+                    }
+                    b.omega[0] = b.omega[0] * damp_factor;
+                    b.omega[1] = b.omega[1] * damp_factor;
+                    b.omega[2] = b.omega[2] * damp_factor;
                 }
             }
         }

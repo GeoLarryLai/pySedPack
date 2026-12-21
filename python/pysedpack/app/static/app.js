@@ -233,6 +233,9 @@ const player = new VisualPlayer({
   isoCam: $("visIsoCam"),
   frontCam: $("visFrontCam"),
   topCam: $("visTopCam"),
+  bottomStrip: $("visBottomStrip"),
+  miniSlicePanel: $("miniSlicePanel"),
+  miniCurvesPanel: $("miniCurvesPanel"),
   miniSlice: $("visMiniSlice"),
   miniSliceLabel: $("miniSliceLabel"),
   miniCurves: $("visMiniCurves"),
@@ -333,22 +336,31 @@ function renderGrainsView() {
       <td><input type="number" step="10" min="10" max="5000" data-k="d50_um" value="${g.d50_um}"></td>
       <td><input type="number" step="0.05" min="0" max="2" data-k="sorting_phi" value="${g.sorting_phi}"></td>
       <td><select data-k="shape">
-        ${["sphere","ellipsoid","platy","angular","polyhedron"].map((s) => `<option value="${s}" ${g.shape===s?"selected":""}>${s}</option>`).join("")}
+        ${["polyhedron","sphere","ellipsoid","platy","angular"].map((s) => `<option value="${s}" ${g.shape===s?"selected":""}>${s}</option>`).join("")}
+      </select></td>
+      <td><select data-k="habit" ${g.shape==="polyhedron"?"":"disabled"}>
+        ${g.shape==="polyhedron"
+          ? ["subrounded","subangular","angular","rounded","blocky","platy"].map((h) => `<option value="${h}" ${(g.habit||"subrounded")===h?"selected":""}>${h}</option>`).join("")
+          : `<option value="">—</option>`}
       </select></td>
       <td><select data-k="ductile_mode">
         ${["none","contact","bonded"].map((m) => `<option value="${m}" ${g.ductile_mode===m?"selected":""}>${m}</option>`).join("")}
       </select></td>
-      <td><input type="number" step="1" min="0" placeholder="—" data-k="yield_mpa" value="${g.yield_mpa ?? ""}" ${g.ductile_mode==="none"?"disabled":""}></td>
+      <td><input type="number" step="1" min="0" placeholder="—" data-k="yield_mpa" value="${g.yield_mpa ?? ""}" ${(g.ductile_mode==="none" && !g.deform_bend && !g.deform_flatten)?"disabled":""}></td>
+      <td style="text-align:center"><input type="checkbox" data-k="deform_bend" title="Hinged bending (continuous bent sheet)" ${g.deform_bend?"checked":""}></td>
+      <td style="text-align:center"><input type="checkbox" data-k="deform_flatten" title="Contact-imprinted vertex flattening" ${g.deform_flatten?"checked":""}></td>
       <td><button type="button" class="icon-btn" title="Remove" ${grains.length<=1?"disabled":""}>✕</button></td>
     `;
     tr.querySelectorAll("input,select").forEach((inp) => {
       inp.onchange = async () => {
         const k = inp.dataset.k;
-        let v = inp.value;
+        let v = inp.type === "checkbox" ? inp.checked : inp.value;
         if (["fraction","d50_um","sorting_phi"].includes(k)) v = parseFloat(v);
         if (k === "yield_mpa") v = v === "" ? null : parseFloat(v);
         grains[idx][k] = v;
-        if (k === "ductile_mode" && v !== "none" && !grains[idx].yield_mpa) grains[idx].yield_mpa = 15.0;
+        if (k === "shape" && v === "polyhedron" && !grains[idx].habit) grains[idx].habit = "subrounded";
+        if (k === "habit" && v === "platy" && !grains[idx].aspect_ratio) grains[idx].aspect_ratio = 5.5;
+        if ((k === "ductile_mode" && v !== "none" || k === "deform_bend" && v || k === "deform_flatten" && v) && !grains[idx].yield_mpa) grains[idx].yield_mpa = 9.0;
         await pushConfig(`Edit grain ${g.name}`);
         renderGrainsView();
       };
@@ -493,6 +505,9 @@ function renderSidePanel() {
       <div class="row"><label>Lateral drag</label>
         <select id="fDrag" ${fl.preset==="vacuum"?"disabled":""}>${["open","banks"].map((m)=>`<option value="${m}" ${fl.lateral_drag===m?"selected":""}>${m}</option>`).join("")}</select>
       </div>
+      <div class="row"><label>Temp (°C)</label>
+        <input id="fTemp" type="number" step="5" min="0" max="200" value="${fl.temperature_c ?? 20}" title="Ambient temperature (20 °C baseline)">
+      </div>
     `;
     $("gDist").onchange = async (e) => {
       st.distribution_mode = e.target.value;
@@ -515,6 +530,12 @@ function renderSidePanel() {
       await pushConfig(`Flow: ${fl.flow}`);
       renderGrainsView();
       renderSidePanel();
+    };
+    $("fTemp").onchange = async (e) => {
+      fl.temperature_c = parseFloat(e.target.value);
+      if (!Number.isFinite(fl.temperature_c)) fl.temperature_c = 20.0;
+      await pushConfig(`Temp: ${fl.temperature_c} °C`);
+      renderGrainsView();
     };
     $("fVel").onchange = async (e) => {
       fl.velocity_m_s = Math.max(0, Number(e.target.value));
@@ -678,8 +699,10 @@ function renderSidePanel() {
       <h3>Display</h3>
       <div class="row"><label>View mode</label>
         <select id="vMode">
-          <option value="3d_and_2d" ${player.opts.viewMode==="3d_and_2d"?"selected":""}>3D + 2D</option>
           <option value="3d" ${player.opts.viewMode==="3d"?"selected":""}>3D only</option>
+          <option value="3d_2d" ${player.opts.viewMode==="3d_2d"?"selected":""}>3D + 2D Slice</option>
+          <option value="3d_curves" ${player.opts.viewMode==="3d_curves"?"selected":""}>3D + Curves</option>
+          <option value="3d_2d_curves" ${player.opts.viewMode==="3d_2d_curves"?"selected":""}>3D + 2D + Curves</option>
           <option value="2d" ${player.opts.viewMode==="2d"?"selected":""}>2D slice</option>
         </select>
       </div>
