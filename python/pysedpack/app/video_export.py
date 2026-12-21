@@ -61,6 +61,7 @@ class VideoExportOptions:
     theme: str = "light"
     color_by: str = "species"
     show_flow_arrows: bool = True
+    show_vibration_cues: bool = True
     show_bounding_box: bool = True
     show_scale_bar: bool = True
     show_time_badge: bool = True
@@ -153,6 +154,7 @@ class VideoExportOptions:
             theme=str(d.get("theme", "light")),
             color_by=str(d.get("color_by", "species")),
             show_flow_arrows=bool(d.get("show_flow_arrows", True)),
+            show_vibration_cues=bool(d.get("show_vibration_cues", True)),
             show_bounding_box=bool(d.get("show_bounding_box", True)),
             show_scale_bar=bool(d.get("show_scale_bar", True)),
             show_time_badge=bool(d.get("show_time_badge", True)),
@@ -211,6 +213,54 @@ def _is_flow_active(frame: dict[str, Any], timeline_cfg: dict[str, Any] | None) 
         return False
     t = float(frame.get("timeline_t_s", frame.get("time_s", 0.0)))
     return float(fl.get("t_start", 0.0)) - 1e-9 <= t <= float(fl.get("t_end", 0.0)) + 1e-9
+
+
+def _is_vibration_active(frame: dict[str, Any], timeline_cfg: dict[str, Any] | None) -> bool:
+    vb = (timeline_cfg or {}).get("vibration") or {}
+    tracks = frame.get("active_tracks") or [frame.get("stage", "settling")]
+    if "vibration" in tracks:
+        return bool(vb.get("enabled", True))
+    if not vb.get("enabled"):
+        return False
+    t = float(frame.get("timeline_t_s", frame.get("time_s", 0.0)))
+    return float(vb.get("t_start", 0.0)) - 1e-9 <= t <= float(vb.get("t_end", 0.0)) + 1e-9
+
+
+def _vibration_has_vertical(vb: dict[str, Any]) -> bool:
+    return float(vb.get("vertical_ratio", 0.0) or 0.0) > 0.0 or str(vb.get("axis", "horizontal")) in ("vertical", "3d", "shear_3d")
+
+
+def _vibration_shake_mm(
+    frame: dict[str, Any],
+    timeline_cfg: dict[str, Any] | None,
+    visual_idx: int,
+    w: float,
+    h: float,
+) -> tuple[float, float]:
+    """Purely visual container-shake offset (dx, dz) in mm; (0, 0) outside Vibration frames.
+
+    The phase advances 2.1 rad per output frame so the shake visibly oscillates at 18-24 fps.
+    Stored grain coordinates are never modified.
+    """
+    if not _is_vibration_active(frame, timeline_cfg):
+        return (0.0, 0.0)
+    vb = (timeline_cfg or {}).get("vibration") or {}
+    ph = float(visual_idx) * 2.1
+    dx = 0.075 * w * float(np.sin(ph))
+    if _vibration_has_vertical(vb):
+        vr = max(float(vb.get("vertical_ratio", 0.0) or 0.0), 0.6 if str(vb.get("axis")) == "vertical" else 0.0)
+    else:
+        vr = 0.0
+    dz = 0.03 * h * vr * float(np.sin(ph + 1.1))
+    return (dx, dz)
+
+
+def _draw_vibration_arrows(ax: Any, w: float, d: float, h: float, vertical: bool) -> None:
+    """Muted amber double-headed arrows under the container base (screen-space overlay)."""
+    style = {"arrowstyle": "<->", "color": STAGE_COLORS["vibration"], "lw": 2.6, "mutation_scale": 22, "shrinkA": 0, "shrinkB": 0}
+    ax.annotate("", xy=(0.60, 0.035), xytext=(0.32, 0.035), xycoords="axes fraction", arrowprops=style, annotation_clip=False)
+    if vertical:
+        ax.annotate("", xy=(0.68, 0.105), xytext=(0.68, 0.005), xycoords="axes fraction", arrowprops=style, annotation_clip=False)
 
 
 def _stage_label(frame: dict[str, Any], timeline_cfg: dict[str, Any] | None) -> tuple[str, str]:
@@ -288,17 +338,19 @@ def _wrap_periodic(pos_mm: np.ndarray, w_mm: float, d_mm: float, periodic: bool 
     return out
 
 
-def _draw_box_wireframe(ax: Any, w: float, d: float, h: float, color: str, is_cyl: bool, rad: float) -> None:
+def _draw_box_wireframe(
+    ax: Any, w: float, d: float, h: float, color: str, is_cyl: bool, rad: float, dx: float = 0.0, dz: float = 0.0
+) -> None:
     if is_cyl:
         theta = np.linspace(0.0, 2.0 * np.pi, 48)
         cx, cy = 0.5 * w, 0.5 * d
         xs = cx + rad * np.cos(theta)
         ys = cy + rad * np.sin(theta)
-        ax.plot(xs, ys, np.zeros_like(xs), color=color, lw=0.9, alpha=0.75)
-        ax.plot(xs, ys, np.full_like(xs, h), color=color, lw=0.9, alpha=0.55)
+        ax.plot(xs + dx, ys, np.full_like(xs, dz), color=color, lw=0.9, alpha=0.75)
+        ax.plot(xs + dx, ys, np.full_like(xs, h + dz), color=color, lw=0.9, alpha=0.55)
         for ang in (0.0, 0.5 * np.pi, np.pi, 1.5 * np.pi):
             px, py = cx + rad * np.cos(ang), cy + rad * np.sin(ang)
-            ax.plot([px, px], [py, py], [0.0, h], color=color, lw=0.8, alpha=0.45)
+            ax.plot([px + dx, px + dx], [py, py], [dz, h + dz], color=color, lw=0.8, alpha=0.45)
         return
 
     corners = [
@@ -313,6 +365,7 @@ def _draw_box_wireframe(ax: Any, w: float, d: float, h: float, color: str, is_cy
     for a, b in edges:
         xa, ya, za = corners[a]
         xb, yb, zb = corners[b]
+        xa, xb, za, zb = xa + dx, xb + dx, za + dz, zb + dz
         ax.plot([xa, xb], [ya, yb], [za, zb], color=color, lw=0.9, alpha=0.65)
 
 
@@ -368,6 +421,7 @@ def _draw_3d_panel(
     cmap_size: Any,
     cmap_elev: Any,
     px_height: int,
+    visual_idx: int = 0,
 ) -> None:
     w, d, h = container_mm
     ax.set_facecolor(tokens["panel_bg"])
@@ -375,11 +429,17 @@ def _draw_3d_panel(
     ax.set_ylim(0.0, d)
     ax.set_zlim(0.0, h)
     ax.set_box_aspect((w, d, h))
+    # Visual container shake during Vibration frames (render-time only)
+    shake_dx, shake_dz = (0.0, 0.0)
+    vib_on = bool(opts.show_vibration_cues and _is_vibration_active(frame, timeline_cfg))
+    if vib_on:
+        shake_dx, shake_dz = _vibration_shake_mm(frame, timeline_cfg, visual_idx, w, h)
     ax.view_init(elev=elev, azim=azim)
     ax.set_axis_off()
 
+    shake_vec = np.array([shake_dx, 0.0, shake_dz], dtype=np.float64)
     if opts.show_bounding_box:
-        _draw_box_wireframe(ax, w, d, h, tokens["box"], is_cyl, cyl_r_mm)
+        _draw_box_wireframe(ax, w, d, h, tokens["box"], is_cyl, cyl_r_mm, shake_dx, shake_dz)
 
     pos_m = np.asarray(frame["positions_m"], dtype=np.float64)
     rad_m = np.asarray(frame["radii_m"], dtype=np.float64)
@@ -409,7 +469,7 @@ def _draw_3d_panel(
                 if vj.shape[0] < 4:
                     continue
                 shift = p_wrapped[j] - p_centers[j]
-                vj_w = vj + shift
+                vj_w = vj + shift + shake_vec
                 try:
                     hull = ConvexHull(vj_w)
                 except Exception:
@@ -444,7 +504,7 @@ def _draw_3d_panel(
             tri_idx = np.asarray(BENT_PLATE_FACES, dtype=np.int64).reshape(-1, 3)
             for bi in range(bp_v.shape[0]):
                 col_b = MAT_PALETTE[int(bp_m[bi]) % len(MAT_PALETTE)]
-                vb = bp_v[bi]
+                vb = bp_v[bi] + shake_vec
                 for tri in tri_idx:
                     bp_faces.append(vb[tri])
                     bp_cols.append(col_b)
@@ -468,9 +528,9 @@ def _draw_3d_panel(
         px_per_mm = (px_height * 0.58) / max(h, w, d, 1.0)
         sizes = np.clip((rad_mm * px_per_mm * 1.15) ** 2, 10.0, 900.0)
         ax.scatter(
-            pos_mm[:, 0],
+            pos_mm[:, 0] + shake_dx,
             pos_mm[:, 1],
-            pos_mm[:, 2],
+            pos_mm[:, 2] + shake_dz,
             s=sizes,
             c=colors,
             edgecolors=tokens["edge"],
@@ -483,8 +543,8 @@ def _draw_3d_panel(
     platen_z_m = frame.get("platen_z_m")
     if platen_z_m is not None and np.isfinite(platen_z_m):
         pz = float(platen_z_m) * 1e3
-        xx, yy = np.meshgrid([0.0, w], [0.0, d])
-        zz = np.full_like(xx, pz)
+        xx, yy = np.meshgrid([shake_dx, w + shake_dx], [0.0, d])
+        zz = np.full_like(xx, pz + shake_dz)
         ax.plot_surface(xx, yy, zz, color="#65568a", alpha=0.28, shade=False)
 
     # Optional 2D slice indicator rectangle
@@ -493,13 +553,13 @@ def _draw_3d_panel(
         frac = opts.slice_frac
         if ax_name == "y":
             sy = frac * d
-            ax.plot([0, w, w, 0, 0], [sy, sy, sy, sy, sy], [0, 0, h, h, 0], color="#1f6b7d", lw=1.3, ls="--", alpha=0.85)
+            ax.plot([shake_dx, w + shake_dx, w + shake_dx, shake_dx, shake_dx], [sy, sy, sy, sy, sy], [shake_dz, shake_dz, h + shake_dz, h + shake_dz, shake_dz], color="#1f6b7d", lw=1.3, ls="--", alpha=0.85)
         elif ax_name == "x":
             sx = frac * w
-            ax.plot([sx, sx, sx, sx, sx], [0, d, d, 0, 0], [0, 0, h, h, 0], color="#1f6b7d", lw=1.3, ls="--", alpha=0.85)
+            ax.plot([sx + shake_dx, sx + shake_dx, sx + shake_dx, sx + shake_dx, sx + shake_dx], [0, d, d, 0, 0], [shake_dz, shake_dz, h + shake_dz, h + shake_dz, shake_dz], color="#1f6b7d", lw=1.3, ls="--", alpha=0.85)
         else:
             sz = frac * h
-            ax.plot([0, w, w, 0, 0], [0, 0, d, d, 0], [sz, sz, sz, sz, sz], color="#1f6b7d", lw=1.3, ls="--", alpha=0.85)
+            ax.plot([shake_dx, w + shake_dx, w + shake_dx, shake_dx, shake_dx], [0, 0, d, d, 0], [sz + shake_dz, sz + shake_dz, sz + shake_dz, sz + shake_dz, sz + shake_dz], color="#1f6b7d", lw=1.3, ls="--", alpha=0.85)
 
     # Flow arrows — STRICTLY only during active Fluid Flow frames
     if opts.show_flow_arrows and _is_flow_active(frame, timeline_cfg):
@@ -516,6 +576,11 @@ def _draw_3d_panel(
                 arrow_length_ratio=0.22,
                 linewidth=1.8,
             )
+
+    # Vibration cues — STRICTLY only during active Vibration frames (fixed reference, container shakes)
+    if vib_on:
+        vb = (timeline_cfg or {}).get("vibration") or {}
+        _draw_vibration_arrows(ax, w, d, h, _vibration_has_vertical(vb))
 
     if opts.show_scale_bar:
         bar_mm = 1.0 if w >= 2.0 else 0.5
@@ -817,24 +882,24 @@ def _encode_single_video(
                 ax3d = fig.add_subplot(gs[:, 0], projection="3d")
                 ax2d = fig.add_subplot(gs[0, 1])
                 axpl = fig.add_subplot(gs[1, 1])
-                _draw_3d_panel(ax3d, fr, container_mm=container_mm, is_cyl=is_cyl, cyl_r_mm=cyl_r_mm, periodic=periodic, opts=opts, azim=azim, elev=base_elev, tokens=tokens, timeline_cfg=timeline_cfg, r_range=r_range, cmap_size=cmap_size, cmap_elev=cmap_elev, px_height=height)
+                _draw_3d_panel(ax3d, fr, container_mm=container_mm, is_cyl=is_cyl, cyl_r_mm=cyl_r_mm, periodic=periodic, opts=opts, azim=azim, elev=base_elev, tokens=tokens, timeline_cfg=timeline_cfg, r_range=r_range, cmap_size=cmap_size, cmap_elev=cmap_elev, px_height=height, visual_idx=k)
                 _draw_2d_slice_panel(ax2d, fr, container_mm=container_mm, periodic=periodic, opts=opts, tokens=tokens, r_range=r_range, cmap_size=cmap_size, cmap_elev=cmap_elev)
                 _draw_plots_panel(axpl, frames, fi, tokens=tokens, timeline_cfg=timeline_cfg)
             elif mode == "3d_2d":
                 gs = fig.add_gridspec(1, 2, width_ratios=[1.2, 1.0], left=0.02, right=0.97, top=0.93, bottom=0.06, wspace=0.12)
                 ax3d = fig.add_subplot(gs[0, 0], projection="3d")
                 ax2d = fig.add_subplot(gs[0, 1])
-                _draw_3d_panel(ax3d, fr, container_mm=container_mm, is_cyl=is_cyl, cyl_r_mm=cyl_r_mm, periodic=periodic, opts=opts, azim=azim, elev=base_elev, tokens=tokens, timeline_cfg=timeline_cfg, r_range=r_range, cmap_size=cmap_size, cmap_elev=cmap_elev, px_height=height)
+                _draw_3d_panel(ax3d, fr, container_mm=container_mm, is_cyl=is_cyl, cyl_r_mm=cyl_r_mm, periodic=periodic, opts=opts, azim=azim, elev=base_elev, tokens=tokens, timeline_cfg=timeline_cfg, r_range=r_range, cmap_size=cmap_size, cmap_elev=cmap_elev, px_height=height, visual_idx=k)
                 _draw_2d_slice_panel(ax2d, fr, container_mm=container_mm, periodic=periodic, opts=opts, tokens=tokens, r_range=r_range, cmap_size=cmap_size, cmap_elev=cmap_elev)
             elif mode == "3d_plots":
                 gs = fig.add_gridspec(1, 2, width_ratios=[1.15, 1.0], left=0.02, right=0.97, top=0.92, bottom=0.12, wspace=0.16)
                 ax3d = fig.add_subplot(gs[0, 0], projection="3d")
                 axpl = fig.add_subplot(gs[0, 1])
-                _draw_3d_panel(ax3d, fr, container_mm=container_mm, is_cyl=is_cyl, cyl_r_mm=cyl_r_mm, periodic=periodic, opts=opts, azim=azim, elev=base_elev, tokens=tokens, timeline_cfg=timeline_cfg, r_range=r_range, cmap_size=cmap_size, cmap_elev=cmap_elev, px_height=height)
+                _draw_3d_panel(ax3d, fr, container_mm=container_mm, is_cyl=is_cyl, cyl_r_mm=cyl_r_mm, periodic=periodic, opts=opts, azim=azim, elev=base_elev, tokens=tokens, timeline_cfg=timeline_cfg, r_range=r_range, cmap_size=cmap_size, cmap_elev=cmap_elev, px_height=height, visual_idx=k)
                 _draw_plots_panel(axpl, frames, fi, tokens=tokens, timeline_cfg=timeline_cfg)
             elif mode == "3d":
                 ax3d = fig.add_axes([0.01, 0.02, 0.98, 0.96], projection="3d")
-                _draw_3d_panel(ax3d, fr, container_mm=container_mm, is_cyl=is_cyl, cyl_r_mm=cyl_r_mm, periodic=periodic, opts=opts, azim=azim, elev=base_elev, tokens=tokens, timeline_cfg=timeline_cfg, r_range=r_range, cmap_size=cmap_size, cmap_elev=cmap_elev, px_height=height)
+                _draw_3d_panel(ax3d, fr, container_mm=container_mm, is_cyl=is_cyl, cyl_r_mm=cyl_r_mm, periodic=periodic, opts=opts, azim=azim, elev=base_elev, tokens=tokens, timeline_cfg=timeline_cfg, r_range=r_range, cmap_size=cmap_size, cmap_elev=cmap_elev, px_height=height, visual_idx=k)
             elif mode == "2d":
                 ax2d = fig.add_axes([0.06, 0.06, 0.88, 0.86])
                 _draw_2d_slice_panel(ax2d, fr, container_mm=container_mm, periodic=periodic, opts=opts, tokens=tokens, r_range=r_range, cmap_size=cmap_size, cmap_elev=cmap_elev)

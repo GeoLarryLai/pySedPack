@@ -75,6 +75,7 @@ const exportOpts = {
   theme: "light",
   color_by: "species",
   show_flow_arrows: true,
+  show_vibration_cues: true,
   show_bounding_box: true,
   show_scale_bar: true,
   show_time_badge: true,
@@ -721,6 +722,7 @@ function renderSidePanel() {
         <label class="chk"><input type="checkbox" id="ovPlaten" ${player.opts.showPlaten?"checked":""}> Platen</label>
         <label class="chk"><input type="checkbox" id="ovSlice" ${player.opts.showSlice?"checked":""}> Slice plane</label>
         <label class="chk"><input type="checkbox" id="ovFlow" ${player.opts.showFlow?"checked":""}> Flow profile</label>
+        <label class="chk"><input type="checkbox" id="ovVib" ${player.opts.showVibration?"checked":""}> Vibration cues</label>
       </div>
     `;
     $("vQuickRes").onchange = (e) => {
@@ -741,6 +743,7 @@ function renderSidePanel() {
     $("ovPlaten").onchange = (e) => player.setOptions({ showPlaten: e.target.checked });
     $("ovSlice").onchange = (e) => player.setOptions({ showSlice: e.target.checked });
     $("ovFlow").onchange = (e) => player.setOptions({ showFlow: e.target.checked });
+    $("ovVib").onchange = (e) => player.setOptions({ showVibration: e.target.checked });
     $("helpBar").textContent = "Drag to rotate, scroll to zoom, right-drag to pan. Export 360p/720p/1080p MP4 from the right panel.";
   }
 }
@@ -764,6 +767,7 @@ function syncExportModalFromState() {
   $("expTheme").value = exportOpts.theme;
   $("expColor").value = exportOpts.color_by;
   $("expFlowArrows").checked = exportOpts.show_flow_arrows;
+  $("expVibCues").checked = exportOpts.show_vibration_cues;
   $("expBbox").checked = exportOpts.show_bounding_box;
   $("expScaleBar").checked = exportOpts.show_scale_bar;
   $("expTimeBadge").checked = exportOpts.show_time_badge;
@@ -788,6 +792,7 @@ function readExportModalToState() {
   exportOpts.theme = $("expTheme").value;
   exportOpts.color_by = $("expColor").value;
   exportOpts.show_flow_arrows = $("expFlowArrows").checked;
+  exportOpts.show_vibration_cues = $("expVibCues").checked;
   exportOpts.show_bounding_box = $("expBbox").checked;
   exportOpts.show_scale_bar = $("expScaleBar").checked;
   exportOpts.show_time_badge = $("expTimeBadge").checked;
@@ -831,7 +836,7 @@ for (const id of [
   "expRes", "expFps", "expPacing", "expMode", "expLayout",
   "expPart3d", "expPart2d", "expPartPlots",
   "expCam", "expAzim", "expElev", "expTurntable",
-  "expTheme", "expColor", "expFlowArrows", "expBbox", "expScaleBar", "expTimeBadge", "expSliceLine",
+  "expTheme", "expColor", "expFlowArrows", "expVibCues", "expBbox", "expScaleBar", "expTimeBadge", "expSliceLine",
 ]) {
   $(id)?.addEventListener("change", readExportModalToState);
 }

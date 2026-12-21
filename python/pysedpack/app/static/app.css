@@ -382,3 +382,8 @@ h3:first-child{margin-top:2px}
 #toast{position:fixed;right:16px;bottom:68px;max-width:380px;z-index:90;display:flex;flex-direction:column;gap:6px}
 #toast div{background:#1d1d1f;color:#fff;border-radius:6px;padding:8px 12px;font-size:12.5px;box-shadow:0 4px 12px rgba(0,0,0,.2)}
 #toast div.e{background:var(--err)}
+
+/* Vibration cues overlay (Tab 5), visible only on Vibration frames */
+.vib-cue { position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); display: flex; align-items: center; gap: 10px; pointer-events: none; z-index: 3; }
+.vib-cue[hidden] { display: none; }
+.vib-cue svg path { fill: none; stroke: #c08a45; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; }

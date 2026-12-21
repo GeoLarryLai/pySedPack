@@ -79,7 +79,7 @@ PRESETS: dict[str, dict[str, Any]] = {
             "vibration": {
                 "enabled": True,
                 "t_start": 0.20,
-                "t_end": 0.24,
+                "t_end": 0.26,
                 "amplitude_g": 2.0,
                 "frequency_hz": 60.0,
                 "axis": "horizontal",
@@ -87,8 +87,8 @@ PRESETS: dict[str, dict[str, Any]] = {
             },
             "compaction": {
                 "enabled": True,
-                "t_start": 0.24,
-                "t_end": 0.34,
+                "t_start": 0.26,
+                "t_end": 0.36,
                 "target_stress_mpa": 50.0,
                 "platen_angle_deg": 0.0,
                 "mode": "confined",
@@ -101,7 +101,7 @@ PRESETS: dict[str, dict[str, Any]] = {
     "mica_still": {
         "id": "mica_still",
         "name": "Mica Still",
-        "subtitle": "80% subangular quartz + 20% platy mica · still water · compaction",
+        "subtitle": "80% subangular quartz + 20% platy mica · still water · vibration · compaction",
         "setup": {
             "container_shape": "box",
             "mode": "3d",
@@ -185,9 +185,9 @@ PRESETS: dict[str, dict[str, Any]] = {
                 "lateral_drag": "open",
             },
             "vibration": {
-                "enabled": False,
+                "enabled": True,
                 "t_start": 0.22,
-                "t_end": 0.26,
+                "t_end": 0.28,
                 "amplitude_g": 2.0,
                 "frequency_hz": 60.0,
                 "axis": "horizontal",
@@ -195,8 +195,8 @@ PRESETS: dict[str, dict[str, Any]] = {
             },
             "compaction": {
                 "enabled": True,
-                "t_start": 0.22,
-                "t_end": 0.34,
+                "t_start": 0.28,
+                "t_end": 0.40,
                 "target_stress_mpa": 50.0,
                 "platen_angle_deg": 0.0,
                 "mode": "confined",
@@ -209,7 +209,7 @@ PRESETS: dict[str, dict[str, Any]] = {
     "mica_flowing": {
         "id": "mica_flowing",
         "name": "Mica Flowing",
-        "subtitle": "80% subangular quartz + 20% platy mica · log-law current (0.25 m/s) · compaction",
+        "subtitle": "80% subangular quartz + 20% platy mica · log-law current (0.12 m/s) · vibration · compaction",
         "setup": {
             "container_shape": "box",
             "mode": "3d",
@@ -295,7 +295,7 @@ PRESETS: dict[str, dict[str, Any]] = {
             "vibration": {
                 "enabled": True,
                 "t_start": 0.22,
-                "t_end": 0.26,
+                "t_end": 0.28,
                 "amplitude_g": 1.8,
                 "frequency_hz": 60.0,
                 "axis": "horizontal",
@@ -303,8 +303,8 @@ PRESETS: dict[str, dict[str, Any]] = {
             },
             "compaction": {
                 "enabled": True,
-                "t_start": 0.26,
-                "t_end": 0.36,
+                "t_start": 0.28,
+                "t_end": 0.38,
                 "target_stress_mpa": 50.0,
                 "platen_angle_deg": 0.0,
                 "mode": "confined",

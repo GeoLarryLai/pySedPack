@@ -32,6 +32,11 @@ function _quatRotateSim(qw, qx, qy, qz, vx, vy, vz) {
   ];
 }
 
+function _vibHasVertical(vib) {
+  if (!vib) return false;
+  return Number(vib.vertical_ratio) > 0 || ["vertical", "3d", "shear_3d"].includes(vib.axis);
+}
+
 export class VisualPlayer {
   constructor(dom) {
     this.dom = dom;
@@ -53,6 +58,9 @@ export class VisualPlayer {
     this.platenMesh = null;
     this.slicePlaneMesh = null;
     this.flowGroup = null;
+    this.shakeGroup = null;
+    this.vibCueEl = document.getElementById("vibCueOverlay");
+    this.vibCueVEl = document.getElementById("vibCueV");
 
     this.meta = null;
     this.nParticles = 0;
@@ -79,6 +87,7 @@ export class VisualPlayer {
       showPlaten: true,
       showSlice: false,
       showFlow: true,
+      showVibration: true,
     };
 
     this._tmpColor = new THREE.Color();
@@ -200,6 +209,7 @@ export class VisualPlayer {
     if (this.platenMesh) this.platenMesh.visible = this.opts.showPlaten;
     if (this.slicePlaneMesh) this.slicePlaneMesh.visible = this.opts.showSlice;
     this._updateFlowVisibility(this.curFrame);
+    this._applyVibrationVisual(this.curFrame);
     this._applyViewLayout();
     this._updateSlicePlaneTransform();
     this._applyColors(this.curFrame);
@@ -295,7 +305,7 @@ export class VisualPlayer {
   }
 
   _buildSceneObjects() {
-    for (const obj of [this.instancedMesh, this.polyGroup, this.bentGroup, this.containerGroup, this.platenMesh, this.slicePlaneMesh, this.flowGroup]) {
+    for (const obj of [this.shakeGroup, this.flowGroup]) {
       if (obj) this.scene.remove(obj);
     }
     this.instancedMesh = null;
@@ -304,6 +314,8 @@ export class VisualPlayer {
     this.bentGroup = null;
     this.bentMeshes = [];
     this.flatPolyMap = new Map();
+    this.shakeGroup = new THREE.Group();
+    this.scene.add(this.shakeGroup);
 
     const c = this.meta.container;
     const W = c.width_mm || 2.4;
@@ -320,7 +332,7 @@ export class VisualPlayer {
       const mat = new THREE.MeshStandardMaterial({ roughness: 0.44, metalness: 0.08 });
       this.instancedMesh = new THREE.InstancedMesh(geom, mat, this.polyStart);
       this.instancedMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-      this.scene.add(this.instancedMesh);
+      this.shakeGroup.add(this.instancedMesh);
     }
 
     // 1b. Exact faceted irregular polyhedra meshes (polyStart .. nParticles - 1)
@@ -360,7 +372,7 @@ export class VisualPlayer {
         this.polyGroup.add(mesh);
         this.polyMeshes.push(mesh);
       }
-      this.scene.add(this.polyGroup);
+      this.shakeGroup.add(this.polyGroup);
     }
 
     // Track which polyhedra have per-frame flattened world vertices
@@ -398,7 +410,7 @@ export class VisualPlayer {
         this.bentGroup.add(mesh);
         this.bentMeshes.push(mesh);
       }
-      this.scene.add(this.bentGroup);
+      this.shakeGroup.add(this.bentGroup);
     }
 
     // 2. Container wireframe (Three.js Y-up, R_x(-90): sim (x, y, z) -> Three (x - W/2, z, D/2 - y))
@@ -417,21 +429,21 @@ export class VisualPlayer {
     floor.rotation.x = -Math.PI / 2;
     this.containerGroup.add(floor);
     this.containerGroup.visible = this.opts.showContainer;
-    this.scene.add(this.containerGroup);
+    this.shakeGroup.add(this.containerGroup);
 
     // 3. Compaction platen
     const pGeo = new THREE.BoxGeometry(W * 0.98, 0.07, D * 0.98);
     const pMat = new THREE.MeshStandardMaterial({ color: 0x9aa4b0, transparent: true, opacity: 0.55, metalness: 0.35, roughness: 0.4 });
     this.platenMesh = new THREE.Mesh(pGeo, pMat);
     this.platenMesh.visible = false;
-    this.scene.add(this.platenMesh);
+    this.shakeGroup.add(this.platenMesh);
 
     // 4. Slice plane indicator
     const sGeo = new THREE.PlaneGeometry(W, H);
     const sMat = new THREE.MeshBasicMaterial({ color: 0x2b7bba, transparent: true, opacity: 0.16, side: THREE.DoubleSide, depthWrite: false });
     this.slicePlaneMesh = new THREE.Mesh(sGeo, sMat);
     this.slicePlaneMesh.visible = this.opts.showSlice;
-    this.scene.add(this.slicePlaneMesh);
+    this.shakeGroup.add(this.slicePlaneMesh);
     this._updateSlicePlaneTransform();
 
     // 5. Flow arrows (shown strictly during active Fluid Flow frames)
@@ -445,6 +457,7 @@ export class VisualPlayer {
     }
     this.flowGroup.visible = false;
     this.scene.add(this.flowGroup);
+
   }
 
   _updateSlicePlaneTransform() {
@@ -516,7 +529,39 @@ export class VisualPlayer {
     }
   }
 
+  _isVibrationActive(fi) {
+    const vib = this.meta?.timeline?.vibration;
+    const mf = this.meta?.frames?.[fi];
+    const tracks = mf ? (mf.active_tracks || [mf.stage]) : [];
+    return Boolean(vib?.enabled && tracks.includes("vibration"));
+  }
+
+  _applyVibrationVisual(fi) {
+    const on = Boolean(this.opts.showVibration && this._isVibrationActive(fi));
+    if (this.vibCueEl) {
+      this.vibCueEl.hidden = !on;
+      if (this.vibCueVEl) this.vibCueVEl.style.display = _vibHasVertical(this.meta?.timeline?.vibration) ? "" : "none";
+    }
+    if (!this.shakeGroup) return;
+    if (!on) {
+      this.shakeGroup.position.set(0, 0, 0);
+      return;
+    }
+    // Purely visual, render-time offset (stored grain coordinates are untouched).
+    // Phase advances 2.1 rad per frame so it visibly oscillates at 18-24 fps.
+    const c = this.meta.container;
+    const W = c.width_mm || 2.4;
+    const H = c.height_mm || 5.0;
+    const vib = this.meta.timeline.vibration;
+    const ph = fi * 2.1;
+    const dx = 0.075 * W * Math.sin(ph);
+    const vr = _vibHasVertical(vib) ? Math.max(Number(vib.vertical_ratio) || 0, vib.axis === "vertical" ? 0.6 : 0) : 0;
+    const dy = 0.03 * H * vr * Math.sin(ph + 1.1);
+    this.shakeGroup.position.set(dx, dy, 0);
+  }
+
   _updateFlowVisibility(fi) {
+
     if (!this.flowGroup) return;
     const flow = this.meta?.timeline?.flow;
     const mf = this.meta?.frames?.[fi];
@@ -633,6 +678,7 @@ export class VisualPlayer {
 
     this._applyColors(fi);
     this._updateFlowVisibility(fi);
+    this._applyVibrationVisual(fi);
 
     const mf = this.meta.frames[fi];
     if (this.platenMesh) {

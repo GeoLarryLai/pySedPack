@@ -127,3 +127,21 @@ def test_mica_flowing_preset_channel_and_current() -> None:
     assert cfg["timeline"]["flow"]["velocity_m_s"] == pytest.approx(0.12)
     assert cfg["timeline"]["target_frames"] == 120
     assert cfg["timeline"]["compaction"]["ramp_steps"] == 240
+
+
+def test_vibration_presets_and_export_cues_option() -> None:
+    import inspect
+    from pysedpack.app.video_export import VideoExportOptions, render_video_export
+
+    still = get_preset("mica_still")
+    assert still["timeline"]["vibration"]["enabled"] is True
+    assert still["timeline"]["vibration"]["t_start"] == pytest.approx(0.22)
+    assert still["timeline"]["vibration"]["t_end"] == pytest.approx(0.28)
+    assert still["timeline"]["compaction"]["t_start"] == pytest.approx(0.28)
+    flowing = get_preset("mica_flowing")
+    assert "0.12 m/s" in flowing["subtitle"]
+    assert "0.25 m/s" not in flowing["subtitle"]
+    assert VideoExportOptions().show_vibration_cues is True
+    assert VideoExportOptions.from_dict({"show_vibration_cues": False}).show_vibration_cues is False
+    assert "show_vibration_cues" in inspect.signature(VideoExportOptions).parameters
+    assert callable(render_video_export)

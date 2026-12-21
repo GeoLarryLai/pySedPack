@@ -138,6 +138,10 @@
         <div class="vis-stage" id="visStage">
           <canvas id="visCanvas3d"></canvas>
           <canvas id="visCanvas2dFull" hidden></canvas>
+          <div id="vibCueOverlay" class="vib-cue" hidden aria-hidden="true">
+            <svg id="vibCueH" width="120" height="22" viewBox="0 0 120 22"><path d="M8 11H112M8 11l12-7M8 11l12 7M112 11l-12-7M112 11l-12 7"/></svg>
+            <svg id="vibCueV" width="22" height="64" viewBox="0 0 22 64"><path d="M11 6V58M11 6l-7 12M11 6l7 12M11 58l-7-12M11 58l7-12"/></svg>
+          </div>
           <div class="vis-hud-left">
             <span id="visStageBadge" class="stage-pill">&#9679; Settling</span>
             <span id="visTimeReadout" class="time-pill">t = 0.000 s &middot; Frame 1 / 1</span>
@@ -302,6 +306,7 @@
       </div>
       <div class="exp-checks exp-checks-2col">
         <label class="chk"><input type="checkbox" id="expFlowArrows" checked> Flow arrows</label>
+        <label class="chk"><input type="checkbox" id="expVibCues" checked> Vibration cues</label>
         <label class="chk"><input type="checkbox" id="expBbox" checked> Bounding box</label>
         <label class="chk"><input type="checkbox" id="expScaleBar" checked> Scale bar</label>
         <label class="chk"><input type="checkbox" id="expTimeBadge" checked> Time &amp; stage</label>
