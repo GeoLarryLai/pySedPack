@@ -1,0 +1,811 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Larry Syu-Heng Lai
+// Main controller for the 5-tab pySedPack local browser app.
+
+import { TimelineEditor } from "./timeline.js";
+import { VisualPlayer } from "./viewer3d.js";
+
+const $ = (id) => document.getElementById(id);
+
+const STEPS = [
+  { id: "setup",    title: "Setup",                  view: "viewSetup" },
+  { id: "grains",   title: "Grains & Fluid",         view: "viewGrains" },
+  { id: "simulate", title: "Simulate",               view: "viewTimeline" },
+  { id: "analysis", title: "Thin Section & Poro-Perm", view: "viewAnalysis" },
+  { id: "visual",   title: "Visual",                 view: "viewVisual" },
+];
+
+const HELP_ITEMS = {
+  ductile: [
+    "none: rigid elastic-frictional grain",
+    "contact: Thornton-Ning contact plasticity above yield stress",
+    "bonded: deformable multi-sphere bonded cluster (mica / soft lithic)",
+  ],
+  distribution: [
+    "random: mixed uniformly across height",
+    "fining upward: coarse grains at bottom, fine at top",
+    "coarsening upward: fine grains at bottom, coarse at top",
+    "layered: stratigraphic bands by grain population",
+  ],
+  release: [
+    "batch: all grains placed in box at t = 0",
+    "continuous: gradual top-of-box release over Settling window",
+  ],
+  fluid: [
+    "One-way coupling: Ferguson-Church drag + Di Felice hindered settling",
+    "Flow profile applies horizontal current along +X during the Flow track",
+  ],
+  timeline: [
+    "Drag clip body to shift start time; drag edges to resize duration",
+    "Toggle tracks ON (✓) or OFF (◌); Settling is always active",
+    "Continuous release must end before Compaction starts",
+  ],
+  pnm: [
+    "Extracts 3D pore network (PoreSpy SNOW2) and solves Stokes flow (OpenPNM)",
+    "Optional add-on: install separately with pip install porespy openpnm",
+  ],
+};
+
+const PRESET_ICONS = {
+  mature_quartz: '<svg viewBox="0 0 36 36"><circle cx="11" cy="24" r="4.5"/><circle cx="21" cy="25" r="4"/><circle cx="16" cy="16" r="4.2"/><circle cx="25" cy="16" r="3.6"/><path d="M5 30h26"/></svg>',
+  mica_still: '<svg viewBox="0 0 36 36"><circle cx="10" cy="24" r="4"/><rect x="16" y="21" width="13" height="3.2" rx="1.5"/><circle cx="22" cy="14" r="3.8"/><rect x="6" y="13" width="11" height="3" rx="1.5" transform="rotate(-12 11 14)"/><path d="M5 30h26"/></svg>',
+  mica_flowing: '<svg viewBox="0 0 36 36"><path d="M5 9c4-2 8 2 12 0s8 2 12 0"/><path d="M25 6l4 3-4 3"/><circle cx="12" cy="23" r="4"/><rect x="18" y="20" width="12" height="3" rx="1.5" transform="rotate(14 24 21)"/><path d="M5 30h26"/></svg>',
+};
+
+let ST = null;
+let curStep = 0;
+let selectedTrack = "settling";
+let busy = false;
+let activeJobId = null;
+let sliceAxis = "y";
+let sliceFrac = 0.5;
+let lastMp4Url = null;
+
+function toast(msg, err = false) {
+  const d = document.createElement("div");
+  d.textContent = msg;
+  if (err) d.className = "e";
+  $("toast").appendChild(d);
+  setTimeout(() => d.remove(), err ? 6500 : 3200);
+}
+
+async function api(method, url, body) {
+  const opts = { method, headers: {} };
+  if (body !== undefined) {
+    opts.headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(body);
+  }
+  const res = await fetch(url, opts);
+  const isJson = (res.headers.get("content-type") || "").includes("json");
+  const data = isJson ? await res.json() : null;
+  if (!res.ok) {
+    const msg = (data && data.detail) || `HTTP ${res.status}`;
+    toast(msg, true);
+    throw new Error(msg);
+  }
+  return data;
+}
+
+function setProgress(job) {
+  const bar = $("progBar");
+  const txt = $("progTxt");
+  const cancelBtn = $("cancelJobBtn");
+  if (!job) {
+    bar.classList.remove("on", "err");
+    txt.textContent = "";
+    txt.classList.remove("err");
+    cancelBtn.hidden = true;
+    return;
+  }
+  bar.classList.add("on");
+  bar.classList.toggle("err", job.state === "error");
+  txt.classList.toggle("err", job.state === "error");
+  const pct = Math.round((100 * Math.min(job.n, job.N)) / Math.max(1, job.N));
+  bar.firstElementChild.style.width = pct + "%";
+  if (job.state === "running") {
+    txt.textContent = `Stage ${job.stage_k}/${job.stage_K} · ${job.n} / ${job.N} (${pct}%)` + (job.message ? ` · ${job.message}` : "");
+    cancelBtn.hidden = false;
+  } else if (job.state === "cancelled") {
+    txt.textContent = "✕ Cancelled";
+    cancelBtn.hidden = true;
+  } else if (job.state === "error") {
+    txt.textContent = "✕ " + (job.error || "Failed");
+    cancelBtn.hidden = true;
+  } else {
+    txt.textContent = `✓ Stage ${job.stage_K}/${job.stage_K} · 100% · ${job.seconds} s`;
+    cancelBtn.hidden = true;
+  }
+}
+
+function setBusy(on) {
+  busy = on;
+  document.body.style.cursor = on ? "progress" : "";
+  $("mainBtn").disabled = on;
+  $("undoBtn").disabled = on || !ST?.undo?.length;
+  $("redoBtn").disabled = on || !ST?.redo?.length;
+  $("resetBtn").disabled = on;
+  renderRail();
+}
+
+async function runJob(url, body) {
+  setBusy(true);
+  try {
+    const start = await api("POST", url, body || {});
+    let job = start.job;
+    activeJobId = job.id;
+    setProgress(job);
+    while (job.state === "running") {
+      await new Promise((r) => setTimeout(r, 120));
+      job = await api("GET", "/api/jobs/" + job.id);
+      setProgress(job);
+    }
+    activeJobId = null;
+    if (job.state === "cancelled") {
+      toast("Job cancelled");
+      setTimeout(() => setProgress(null), 2500);
+      return null;
+    }
+    if (job.state === "error") {
+      toast(job.error || "Job failed", true);
+      return null;
+    }
+    setTimeout(() => setProgress(null), 3500);
+    return job.result;
+  } finally {
+    activeJobId = null;
+    setBusy(false);
+  }
+}
+
+async function pushConfig(label) {
+  ST = await api("POST", "/api/config", { ...ST.config, _undo_label: label });
+  updateTopBar();
+}
+
+// Timeline & 3D Player instances
+const tlEditor = new TimelineEditor({
+  rulerEl: $("tlRuler"),
+  lanesEl: $("tlLanes"),
+  tipEl: $("tlDragTip"),
+  durationEl: $("tlDurationReadout"),
+  validEl: $("tlValidStatus"),
+  snapChk: $("tlSnapChk"),
+  zoomLabel: $("tlZoomLabel"),
+  onSelect: (key) => {
+    selectedTrack = key;
+    if (curStep === 2) renderSidePanel();
+  },
+  onCommit: async (label) => {
+    await pushConfig(label);
+    if (curStep === 2) renderSidePanel();
+  },
+});
+
+const player = new VisualPlayer({
+  stage: $("visStage"),
+  canvas3d: $("visCanvas3d"),
+  canvas2dFull: $("visCanvas2dFull"),
+  emptyEl: $("visEmpty"),
+  stageBadge: $("visStageBadge"),
+  timeReadout: $("visTimeReadout"),
+  slider: $("pbSlider"),
+  trackBands: $("pbTrackBands"),
+  pbReadout: $("pbReadout"),
+  playBtn: $("pbPlayBtn"),
+  stepBack: $("pbStepBack"),
+  stepFwd: $("pbStepFwd"),
+  speedSel: $("pbSpeed"),
+  resetCam: $("visResetCam"),
+  isoCam: $("visIsoCam"),
+  frontCam: $("visFrontCam"),
+  topCam: $("visTopCam"),
+  miniSlice: $("visMiniSlice"),
+  miniSliceLabel: $("miniSliceLabel"),
+  miniCurves: $("visMiniCurves"),
+  miniCurveLabel: $("miniCurveLabel"),
+});
+
+function hasRun() {
+  return Boolean(ST?.run);
+}
+
+function renderRail() {
+  const ol = $("steps");
+  ol.innerHTML = "";
+  STEPS.forEach((s, i) => {
+    const locked = (i >= 3 && !hasRun()) || (busy && i !== curStep);
+    const done = (i < curStep) || (i === 2 && hasRun());
+    const li = document.createElement("li");
+    li.className = (i === curStep ? "cur " : "") + (done ? "done " : "") + (locked ? "locked" : "");
+    li.innerHTML = `<span class="n">${done && i !== curStep ? "✓" : i + 1}</span><span>${s.title}</span>`;
+    li.onclick = () => {
+      if (!locked && !busy) goStep(i);
+    };
+    ol.appendChild(li);
+  });
+}
+
+function updateTopBar() {
+  $("docLabel").textContent = ST.doc_label || "pySedPack";
+  const u = ST.undo || [];
+  const r = ST.redo || [];
+  $("undoBtn").disabled = busy || !u.length;
+  $("undoBtn").title = u.length ? `Undo: ${u[u.length - 1]} (Z)` : "Nothing to undo";
+  $("redoBtn").disabled = busy || !r.length;
+  $("redoBtn").title = r.length ? `Redo: ${r[r.length - 1]} (Y)` : "Nothing to redo";
+}
+
+function goStep(idx) {
+  curStep = idx;
+  STEPS.forEach((s, i) => {
+    $(s.view).hidden = i !== idx;
+  });
+  renderRail();
+  renderCurrentView();
+  renderSidePanel();
+}
+
+function renderCurrentView() {
+  if (!ST) return;
+  if (curStep === 0) renderSetupView();
+  else if (curStep === 1) renderGrainsView();
+  else if (curStep === 2) {
+    tlEditor.setData(ST.config.timeline, selectedTrack);
+  } else if (curStep === 3) renderAnalysisView();
+  else if (curStep === 4) {
+    player.resize();
+    if (hasRun() && !player.meta) player.loadFromServer();
+  }
+}
+
+/* ---------- Tab 1: Setup ---------- */
+function renderSetupView() {
+  const host = $("presetCards");
+  host.innerHTML = "";
+  for (const p of ST.presets) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "preset-card" + (ST.config.preset_id === p.id ? " on" : "");
+    btn.innerHTML = `${PRESET_ICONS[p.id] || ""}<b>${p.name}</b><span>${p.subtitle}</span>`;
+    btn.onclick = async () => {
+      if (busy) return;
+      ST = await api("POST", "/api/preset/" + p.id);
+      player.meta = null;
+      updateTopBar();
+      renderRail();
+      renderSetupView();
+      renderSidePanel();
+      toast(`Loaded preset: ${p.name}`);
+    };
+    host.appendChild(btn);
+  }
+  const gpu = ST.capabilities?.gpu;
+  $("gpuStatus").textContent = gpu && gpu.available ? `● GPU: ${gpu.name || "wgpu"}` : "● CPU Rayon backend";
+  $("helpBar").textContent = "Pick a preset or configure container and solver settings on the right.";
+}
+
+/* ---------- Tab 2: Grains & Fluid ---------- */
+function renderGrainsView() {
+  const tb = $("grainsTbody");
+  tb.innerHTML = "";
+  const grains = ST.config.grains;
+  grains.forEach((g, idx) => {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `
+      <td><input type="text" data-k="name" value="${g.name}"></td>
+      <td><input type="number" step="0.05" min="0.05" max="1" data-k="fraction" value="${g.fraction}"></td>
+      <td><input type="number" step="10" min="10" max="5000" data-k="d50_um" value="${g.d50_um}"></td>
+      <td><input type="number" step="0.05" min="0" max="2" data-k="sorting_phi" value="${g.sorting_phi}"></td>
+      <td><select data-k="shape">
+        ${["sphere","ellipsoid","platy","angular","polyhedron"].map((s) => `<option value="${s}" ${g.shape===s?"selected":""}>${s}</option>`).join("")}
+      </select></td>
+      <td><select data-k="ductile_mode">
+        ${["none","contact","bonded"].map((m) => `<option value="${m}" ${g.ductile_mode===m?"selected":""}>${m}</option>`).join("")}
+      </select></td>
+      <td><input type="number" step="1" min="0" placeholder="—" data-k="yield_mpa" value="${g.yield_mpa ?? ""}" ${g.ductile_mode==="none"?"disabled":""}></td>
+      <td><button type="button" class="icon-btn" title="Remove" ${grains.length<=1?"disabled":""}>✕</button></td>
+    `;
+    tr.querySelectorAll("input,select").forEach((inp) => {
+      inp.onchange = async () => {
+        const k = inp.dataset.k;
+        let v = inp.value;
+        if (["fraction","d50_um","sorting_phi"].includes(k)) v = parseFloat(v);
+        if (k === "yield_mpa") v = v === "" ? null : parseFloat(v);
+        grains[idx][k] = v;
+        if (k === "ductile_mode" && v !== "none" && !grains[idx].yield_mpa) grains[idx].yield_mpa = 15.0;
+        await pushConfig(`Edit grain ${g.name}`);
+        renderGrainsView();
+      };
+    });
+    tr.querySelector(".icon-btn").onclick = async () => {
+      grains.splice(idx, 1);
+      await pushConfig("Remove grain population");
+      renderGrainsView();
+    };
+    tb.appendChild(tr);
+  });
+
+  const fl = ST.config.fluid;
+  const st = ST.config.timeline.settling;
+  const fracSum = grains.reduce((a, b) => a + Number(b.fraction || 0), 0);
+  $("grainsFluidSummary").innerHTML = `
+    <div class="sum-card"><b>Populations</b><div>${grains.length} group(s) · sum = ${fracSum.toFixed(2)}</div></div>
+    <div class="sum-card"><b>Distribution</b><div>${st.distribution_mode.replace("_"," ")} · ${st.release_mode}</div></div>
+    <div class="sum-card"><b>Ambient Fluid</b><div>${fl.preset} · ${fl.flow} (${Number(fl.velocity_m_s).toFixed(2)} m/s)</div></div>
+  `;
+  $("helpBar").textContent = "Edit grain populations in the table and fluid/deposition settings on the right.";
+}
+
+/* ---------- Tab 4: Thin Section & Poro-Perm ---------- */
+function renderAnalysisView() {
+  const ready = hasRun();
+  $("analysisEmpty").hidden = ready;
+  $("analysisContent").hidden = !ready;
+  if (!ready) return;
+
+  const pp = ST.poroperm;
+  const mHost = $("poroMetrics");
+  if (pp) {
+    const pnmText = pp.k_pnm_md ? `${pp.k_pnm_md[2]} mD` : "—";
+    mHost.innerHTML = `
+      <div class="metric-box"><b>${(pp.porosity * 100).toFixed(1)}%</b><span>Porosity (&phi;)</span></div>
+      <div class="metric-box"><b>${pp.k_kozeny_carman_md != null ? pp.k_kozeny_carman_md.toFixed(1) + " mD" : "2D"}</b><span>Kozeny-Carman k</span></div>
+      <div class="metric-box"><b>${pp.k_berg_md != null ? pp.k_berg_md.toFixed(1) + " mD" : "—"}</b><span>Berg k</span></div>
+      <div class="metric-box"><b>${pp.k_rumpf_gupte_md != null ? pp.k_rumpf_gupte_md.toFixed(1) + " mD" : pnmText}</b><span>Rumpf-Gupte k</span></div>
+    `;
+  } else {
+    mHost.innerHTML = "";
+  }
+
+  const mplOk = ST.capabilities?.matplotlib?.ok;
+  const ts = Date.now();
+  if (mplOk) {
+    $("thinMeta").textContent = `axis = ${sliceAxis}, pos = ${Math.round(sliceFrac * 100)}%`;
+    $("thinSectionImg").src = `/api/thin-section.png?axis=${sliceAxis}&pos_frac=${sliceFrac}&t=${ts}`;
+    $("thinSectionImg").hidden = false;
+    if (ST.run.has_compaction) {
+      $("compMeta").textContent = "vs Paxton (2002)";
+      $("compCurveImg").src = `/api/compaction-curve.png?t=${ts}`;
+      $("compCurveImg").hidden = false;
+    } else {
+      $("compMeta").textContent = "Compaction track OFF";
+      $("compCurveImg").hidden = true;
+    }
+  } else {
+    $("thinSectionHost").innerHTML = '<div class="disabled-feature hint">Needs: <code>pip install matplotlib</code></div>';
+    $("compCurveHost").innerHTML = '<div class="disabled-feature hint">Needs: <code>pip install matplotlib</code></div>';
+  }
+  $("helpBar").textContent = "Inspect thin section, poro-perm estimates, and export files from the right panel.";
+}
+
+/* ---------- Right Side Panel (Single Primary CTA at Top) ---------- */
+function renderSidePanel() {
+  if (!ST) return;
+  const titleEl = $("stepTitle");
+  const mainBtn = $("mainBtn");
+  const body = $("stepBody");
+  body.innerHTML = "";
+
+  if (curStep === 0) {
+    const s = ST.config.setup;
+    titleEl.textContent = "1 · Setup";
+    mainBtn.textContent = "Continue to Grains & Fluid";
+    mainBtn.onclick = () => goStep(1);
+    body.innerHTML = `
+      <h3>Container</h3>
+      <div class="row"><label>Shape</label><select id="sShape"><option value="box" ${s.container_shape==="box"?"selected":""}>Box</option><option value="cylinder" ${s.container_shape==="cylinder"?"selected":""}>Cylinder</option></select></div>
+      <div class="row"><label>Dimension</label><select id="sMode"><option value="3d" ${s.mode==="3d"?"selected":""}>3D</option><option value="2d" ${s.mode==="2d"?"selected":""}>2D</option></select></div>
+      ${s.container_shape==="cylinder"
+        ? `<div class="row"><label>Radius (mm)</label><input id="sRad" type="number" step="0.1" min="0.5" value="${s.radius_mm}"></div>`
+        : `<div class="row"><label>Width (mm)</label><input id="sW" type="number" step="0.1" min="0.5" value="${s.width_mm}"></div>
+           <div class="row"><label>Depth (mm)</label><input id="sD" type="number" step="0.1" min="0.5" value="${s.depth_mm}"></div>`
+      }
+      <div class="row"><label>Height (mm)</label><input id="sH" type="number" step="0.2" min="1" value="${s.height_mm}"></div>
+      <div class="row"><label>Lateral walls</label><select id="sLat">${["fixed","periodic","open"].map((l)=>`<option value="${l}" ${s.lateral===l?"selected":""}>${l}</option>`).join("")}</select></div>
+      <h3>Solver</h3>
+      <div class="row"><label>Grains</label><input id="sN" type="number" step="20" min="20" max="5000" value="${s.n_grains}"></div>
+      <div class="row"><label>Seed</label><input id="sSeed" type="number" step="1" value="${s.seed}"></div>
+      <div class="row"><label>Backend</label><select id="sBack">${["auto","gpu","cpu"].map((b)=>`<option value="${b}" ${s.backend===b?"selected":""}>${b}</option>`).join("")}</select></div>
+      <div class="row"><label>Precision</label><select id="sPrec">${["f32","f64"].map((p)=>`<option value="${p}" ${s.precision===p?"selected":""}>${p}</option>`).join("")}</select></div>
+    `;
+    const bind = (id, key, num = false) => {
+      const el = $(id);
+      if (!el) return;
+      el.onchange = async () => {
+        s[key] = num ? Number(el.value) : el.value;
+        await pushConfig(`Set ${key}`);
+        renderSidePanel();
+      };
+    };
+    bind("sShape", "container_shape");
+    bind("sMode", "mode");
+    bind("sW", "width_mm", true);
+    bind("sD", "depth_mm", true);
+    bind("sRad", "radius_mm", true);
+    bind("sH", "height_mm", true);
+    bind("sLat", "lateral");
+    bind("sN", "n_grains", true);
+    bind("sSeed", "seed", true);
+    bind("sBack", "backend");
+    bind("sPrec", "precision");
+  } else if (curStep === 1) {
+    const fl = ST.config.fluid;
+    const st = ST.config.timeline.settling;
+    titleEl.textContent = "2 · Grains & Fluid";
+    mainBtn.textContent = "Continue to Simulate";
+    mainBtn.onclick = () => goStep(2);
+    body.innerHTML = `
+      <h3>Deposition Distribution</h3>
+      <div class="row"><label>Grading <button type="button" class="qbtn" data-help="distribution">?</button></label>
+        <select id="gDist">
+          <option value="random" ${st.distribution_mode==="random"?"selected":""}>Random</option>
+          <option value="fining_upward" ${st.distribution_mode==="fining_upward"?"selected":""}>Fining upward</option>
+          <option value="coarsening_upward" ${st.distribution_mode==="coarsening_upward"?"selected":""}>Coarsening upward</option>
+          <option value="layered" ${st.distribution_mode==="layered"?"selected":""}>Layered</option>
+        </select>
+      </div>
+      <h3>Ambient Fluid <button type="button" class="qbtn" data-help="fluid">?</button></h3>
+      <div class="row"><label>Medium</label>
+        <select id="fPreset">${["water","air","vacuum"].map((m)=>`<option value="${m}" ${fl.preset===m?"selected":""}>${m}</option>`).join("")}</select>
+      </div>
+      <div class="row"><label>Flow profile</label>
+        <select id="fFlow" ${fl.preset==="vacuum"?"disabled":""}>${["still","uniform","shear","log_law"].map((m)=>`<option value="${m}" ${fl.flow===m?"selected":""}>${m}</option>`).join("")}</select>
+      </div>
+      <div class="row"><label>Velocity (m/s)</label>
+        <input id="fVel" type="number" step="0.05" min="0" value="${fl.velocity_m_s}" ${fl.preset==="vacuum"||fl.flow==="still"?"disabled":""}>
+      </div>
+      <div class="row"><label>Lateral drag</label>
+        <select id="fDrag" ${fl.preset==="vacuum"?"disabled":""}>${["open","banks"].map((m)=>`<option value="${m}" ${fl.lateral_drag===m?"selected":""}>${m}</option>`).join("")}</select>
+      </div>
+    `;
+    $("gDist").onchange = async (e) => {
+      st.distribution_mode = e.target.value;
+      await pushConfig("Set distribution mode");
+      renderGrainsView();
+    };
+    $("fPreset").onchange = async (e) => {
+      fl.preset = e.target.value;
+      fl.enabled = fl.preset !== "vacuum";
+      if (fl.preset === "water") { fl.density_kg_m3 = 1000; fl.viscosity_pa_s = 0.001002; }
+      if (fl.preset === "air") { fl.density_kg_m3 = 1.225; fl.viscosity_pa_s = 1.81e-5; }
+      await pushConfig(`Fluid: ${fl.preset}`);
+      renderGrainsView();
+      renderSidePanel();
+    };
+    $("fFlow").onchange = async (e) => {
+      fl.flow = e.target.value;
+      ST.config.timeline.flow.flow = fl.flow;
+      ST.config.timeline.flow.enabled = fl.flow !== "still";
+      await pushConfig(`Flow: ${fl.flow}`);
+      renderGrainsView();
+      renderSidePanel();
+    };
+    $("fVel").onchange = async (e) => {
+      fl.velocity_m_s = Math.max(0, Number(e.target.value));
+      ST.config.timeline.flow.velocity_m_s = fl.velocity_m_s;
+      await pushConfig("Set flow velocity");
+      renderGrainsView();
+    };
+    $("fDrag").onchange = async (e) => {
+      fl.lateral_drag = e.target.value;
+      ST.config.timeline.flow.lateral_drag = fl.lateral_drag;
+      await pushConfig("Set lateral drag");
+    };
+  } else if (curStep === 2) {
+    const tl = ST.config.timeline;
+    const tr = tl[selectedTrack];
+    titleEl.textContent = "3 · Simulate";
+    mainBtn.textContent = "Run simulation";
+    mainBtn.onclick = async () => {
+      await pushConfig("Commit timeline");
+      const res = await runJob("/api/run", {});
+      if (res) {
+        ST = res;
+        player.meta = null;
+        updateTopBar();
+        renderRail();
+        toast(`Simulation finished (${ST.run.n_frames} frames)`);
+        goStep(3);
+      }
+    };
+
+    let trackFields = "";
+    if (selectedTrack === "settling") {
+      trackFields = `
+        <div class="row"><label>Release <button type="button" class="qbtn" data-help="release">?</button></label>
+          <select id="tRelMode">
+            <option value="batch" ${tr.release_mode==="batch"?"selected":""}>Batch (t=0)</option>
+            <option value="continuous" ${tr.release_mode==="continuous"?"selected":""}>Continuous</option>
+          </select>
+        </div>
+        ${tr.release_mode==="continuous" ? `<div class="row"><label>Rate (gr/s)</label><input id="tRelRate" type="number" step="100" min="50" placeholder="auto" value="${tr.release_rate_per_s ?? ""}"></div>` : ""}
+        <div class="row"><label>Rain vel.</label>
+          <select id="tRain"><option value="ferguson_church" ${tr.rain_velocity==="ferguson_church"?"selected":""}>Ferguson-Church</option><option value="zero" ${tr.rain_velocity==="zero"?"selected":""}>Zero</option></select>
+        </div>
+      `;
+    } else if (selectedTrack === "flow") {
+      trackFields = `
+        <div class="row"><label>Profile</label><select id="tFlowType">${["still","uniform","shear","log_law"].map((m)=>`<option value="${m}" ${tr.flow===m?"selected":""}>${m}</option>`).join("")}</select></div>
+        <div class="row"><label>Velocity (m/s)</label><input id="tFlowVel" type="number" step="0.05" min="0" value="${tr.velocity_m_s}"></div>
+        <div class="row"><label>Lateral drag</label><select id="tFlowDrag">${["open","banks"].map((m)=>`<option value="${m}" ${tr.lateral_drag===m?"selected":""}>${m}</option>`).join("")}</select></div>
+      `;
+    } else if (selectedTrack === "vibration") {
+      trackFields = `
+        <div class="row"><label>Amplitude (g)</label><input id="tVibA" type="number" step="0.2" min="0" value="${tr.amplitude_g}"></div>
+        <div class="row"><label>Freq. (Hz)</label><input id="tVibF" type="number" step="5" min="5" value="${tr.frequency_hz}"></div>
+        <div class="row"><label>Axis</label><select id="tVibAx">${["horizontal","vertical","3d","shear_3d"].map((m)=>`<option value="${m}" ${tr.axis===m?"selected":""}>${m}</option>`).join("")}</select></div>
+      `;
+    } else if (selectedTrack === "compaction") {
+      trackFields = `
+        <div class="row"><label>Stress (MPa)</label><input id="tCompS" type="number" step="5" min="0" value="${tr.target_stress_mpa}"></div>
+        <div class="row"><label>Angle (&deg;)</label><input id="tCompAng" type="number" step="1" min="0" max="45" value="${tr.platen_angle_deg}"></div>
+        <div class="row"><label>Mode</label><select id="tCompMode"><option value="confined" ${tr.mode==="confined"?"selected":""}>confined</option><option value="unconfined" ${tr.mode==="unconfined"?"selected":""}>unconfined</option></select></div>
+      `;
+    }
+
+    body.innerHTML = `
+      <h3>Selected Track: ${selectedTrack}</h3>
+      <div class="row"><label>Start (s)</label><input id="tStart" type="number" step="0.01" min="0" value="${tr.t_start}"></div>
+      <div class="row"><label>End (s)</label><input id="tEnd" type="number" step="0.01" min="0.02" value="${tr.t_end}"></div>
+      ${trackFields}
+      <h3>Output Sampling</h3>
+      <div class="row"><label>Frames</label><input id="tFrames" type="number" step="6" min="12" max="240" value="${tl.target_frames}"></div>
+      <div class="row"><label>Max steps/stage</label><input id="tMaxSteps" type="number" step="500" min="200" max="20000" value="${tl.max_steps_per_stage}"></div>
+      <div class="card mute">Total duration: <strong>${tlEditor.getTotalDuration().toFixed(2)} s</strong> &middot; ${tl.target_frames} recorded frames</div>
+    `;
+
+    const bindTr = (id, key, num = false, nullable = false) => {
+      const el = $(id);
+      if (!el) return;
+      el.onchange = async () => {
+        if (nullable && el.value === "") tr[key] = null;
+        else tr[key] = num ? Number(el.value) : el.value;
+        tlEditor.render();
+        await pushConfig(`Edit ${selectedTrack} ${key}`);
+        renderSidePanel();
+      };
+    };
+    bindTr("tStart", "t_start", true);
+    bindTr("tEnd", "t_end", true);
+    bindTr("tRelMode", "release_mode");
+    bindTr("tRelRate", "release_rate_per_s", true, true);
+    bindTr("tRain", "rain_velocity");
+    bindTr("tFlowType", "flow");
+    bindTr("tFlowVel", "velocity_m_s", true);
+    bindTr("tFlowDrag", "lateral_drag");
+    bindTr("tVibA", "amplitude_g", true);
+    bindTr("tVibF", "frequency_hz", true);
+    bindTr("tVibAx", "axis");
+    bindTr("tCompS", "target_stress_mpa", true);
+    bindTr("tCompAng", "platen_angle_deg", true);
+    bindTr("tCompMode", "mode");
+    $("tFrames").onchange = async (e) => { tl.target_frames = Math.max(12, Number(e.target.value)); await pushConfig("Set frame count"); };
+    $("tMaxSteps").onchange = async (e) => { tl.max_steps_per_stage = Math.max(200, Number(e.target.value)); await pushConfig("Set step cap"); };
+    $("helpBar").textContent = "Arrange tracks on the timeline, then press Run simulation.";
+  } else if (curStep === 3) {
+    titleEl.textContent = "4 · Thin Section & Poro-Perm";
+    mainBtn.textContent = "Open Visual 3D Player";
+    mainBtn.onclick = () => goStep(4);
+    const pnmCap = ST.capabilities?.pnm || { ok: false, hint: "pip install porespy openpnm" };
+    body.innerHTML = `
+      <h3>Thin-Section Slice</h3>
+      <div class="row"><label>Slice axis</label><select id="aAxis">${["x","y","z"].map((a)=>`<option value="${a}" ${sliceAxis===a?"selected":""}>${a.toUpperCase()}</option>`).join("")}</select></div>
+      <div class="row"><label>Position</label><input id="aPos" type="range" min="0.1" max="0.9" step="0.05" value="${sliceFrac}"><span class="mute">${Math.round(sliceFrac*100)}%</span></div>
+      <h3>Permeability</h3>
+      <div class="card ${pnmCap.ok ? "" : "disabled-feature"}">
+        <label class="chk"><input type="checkbox" id="aPnm" ${pnmCap.ok ? "" : "disabled"}> Pore Network Model (PNM) <button type="button" class="qbtn" data-help="pnm">?</button></label>
+        ${pnmCap.ok ? "" : `<div class="hint">Needs: <code>${pnmCap.hint}</code></div>`}
+      </div>
+      <button type="button" id="aRecompute" style="width:100%">Recompute Poro-Perm</button>
+      <h3>Export Data</h3>
+      <div class="row"><button type="button" id="expCsv" style="flex:1">CSV series</button><button type="button" id="expVtp" style="flex:1">.vtp (3D)</button></div>
+      <div class="row"><button type="button" id="expSed" style="flex:1">.sedpack</button><button type="button" id="expPng" style="flex:1" ${ST.capabilities?.matplotlib?.ok?"":"disabled"}>Thin-section PNG</button></div>
+    `;
+    $("aAxis").onchange = (e) => { sliceAxis = e.target.value; renderAnalysisView(); };
+    $("aPos").oninput = (e) => { sliceFrac = Number(e.target.value); renderAnalysisView(); renderSidePanel(); };
+    $("aRecompute").onclick = async () => {
+      const usePnm = Boolean($("aPnm")?.checked);
+      ST.poroperm = await api("POST", "/api/poroperm", { use_pnm: usePnm });
+      renderAnalysisView();
+      toast("Poro-perm updated");
+    };
+    $("expCsv").onclick = () => triggerDownload("/api/export/csv", "pysedpack_timeseries.csv");
+    $("expVtp").onclick = () => triggerDownload("/api/export/vtp", "pysedpack_pack.vtp");
+    $("expSed").onclick = () => triggerDownload("/api/export/sedpack", "pysedpack_run.sedpack");
+    $("expPng").onclick = () => window.open(`/api/thin-section.png?axis=${sliceAxis}&pos_frac=${sliceFrac}`, "_blank");
+  } else if (curStep === 4) {
+    titleEl.textContent = "5 · Visual";
+    const canMp4 = Boolean(ST.capabilities?.matplotlib?.ok && ST.capabilities?.ffmpeg?.ok);
+    mainBtn.textContent = "Export MP4 (720p)";
+    mainBtn.disabled = busy || !canMp4 || !hasRun();
+    mainBtn.onclick = async () => {
+      const ang = player.getCameraAngles();
+      const res = await runJob("/api/export/mp4", {
+        view: player.opts.viewMode === "2d" ? "2d" : "3d_and_2d",
+        elev: ang.elev,
+        azim: ang.azim,
+        width: 1280,
+        height: 720,
+        fps: 24,
+        slice_axis: player.opts.sliceAxis,
+      });
+      if (res && res.url) {
+        lastMp4Url = res.url;
+        toast(`MP4 ready (${Math.round(res.bytes / 1024)} KB)`);
+        renderSidePanel();
+      }
+    };
+    body.innerHTML = `
+      ${canMp4 ? "" : `<div class="card disabled-feature"><div class="hint">MP4 export needs <code>pip install matplotlib</code> and <code>ffmpeg</code></div></div>`}
+      ${lastMp4Url ? `<div class="card"><a href="${lastMp4Url}" download style="color:var(--accent);font-weight:600">Download exported 720p MP4</a></div>` : ""}
+      <h3>Display</h3>
+      <div class="row"><label>View mode</label>
+        <select id="vMode">
+          <option value="3d_and_2d" ${player.opts.viewMode==="3d_and_2d"?"selected":""}>3D + 2D</option>
+          <option value="3d" ${player.opts.viewMode==="3d"?"selected":""}>3D only</option>
+          <option value="2d" ${player.opts.viewMode==="2d"?"selected":""}>2D slice</option>
+        </select>
+      </div>
+      <div class="row"><label>Color by</label>
+        <select id="vColor">
+          <option value="material" ${player.opts.colorBy==="material"?"selected":""}>Material</option>
+          <option value="velocity" ${player.opts.colorBy==="velocity"?"selected":""}>Velocity</option>
+        </select>
+      </div>
+      <h3>Slice Plane</h3>
+      <div class="row"><label>Axis</label><select id="vAxis">${["x","y","z"].map((a)=>`<option value="${a}" ${player.opts.sliceAxis===a?"selected":""}>${a.toUpperCase()}</option>`).join("")}</select></div>
+      <div class="row"><label>Position</label><input id="vSlice" type="range" min="0.05" max="0.95" step="0.05" value="${player.opts.sliceFrac}"></div>
+      <h3>Overlays</h3>
+      <div class="card" style="display:flex;flex-direction:column;gap:6px">
+        <label class="chk"><input type="checkbox" id="ovBox" ${player.opts.showContainer?"checked":""}> Container</label>
+        <label class="chk"><input type="checkbox" id="ovPlaten" ${player.opts.showPlaten?"checked":""}> Platen</label>
+        <label class="chk"><input type="checkbox" id="ovSlice" ${player.opts.showSlice?"checked":""}> Slice plane</label>
+        <label class="chk"><input type="checkbox" id="ovFlow" ${player.opts.showFlow?"checked":""}> Flow profile</label>
+      </div>
+    `;
+    $("vMode").onchange = (e) => player.setOptions({ viewMode: e.target.value });
+    $("vColor").onchange = (e) => player.setOptions({ colorBy: e.target.value });
+    $("vAxis").onchange = (e) => player.setOptions({ sliceAxis: e.target.value });
+    $("vSlice").oninput = (e) => player.setOptions({ sliceFrac: Number(e.target.value) });
+    $("ovBox").onchange = (e) => player.setOptions({ showContainer: e.target.checked });
+    $("ovPlaten").onchange = (e) => player.setOptions({ showPlaten: e.target.checked });
+    $("ovSlice").onchange = (e) => player.setOptions({ showSlice: e.target.checked });
+    $("ovFlow").onchange = (e) => player.setOptions({ showFlow: e.target.checked });
+    $("helpBar").textContent = "Drag to rotate, scroll to zoom, right-drag to pan. Scrub the slider to inspect any time step.";
+  }
+}
+
+async function triggerDownload(url, fallbackName) {
+  const res = await fetch(url, { method: "POST" });
+  if (!res.ok) { toast("Export failed", true); return; }
+  const blob = await res.blob();
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = fallbackName;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+}
+
+/* ---------- Global Wiring (Undo / Redo / Reset / Cancel / Help (?) / Quit) ---------- */
+$("undoBtn").onclick = async () => {
+  if (busy) return;
+  const r = await api("POST", "/api/undo");
+  ST = r.state;
+  updateTopBar();
+  renderCurrentView();
+  renderSidePanel();
+  toast(`Undone: ${r.undone}`);
+};
+
+$("redoBtn").onclick = async () => {
+  if (busy) return;
+  const r = await api("POST", "/api/redo");
+  ST = r.state;
+  updateTopBar();
+  renderCurrentView();
+  renderSidePanel();
+  toast(`Redone: ${r.redone}`);
+};
+
+$("resetBtn").onclick = async () => {
+  if (busy) return;
+  ST = await api("POST", "/api/reset");
+  player.meta = null;
+  updateTopBar();
+  renderRail();
+  renderCurrentView();
+  renderSidePanel();
+  toast("Reset to preset defaults");
+};
+
+$("cancelJobBtn").onclick = async () => {
+  if (!activeJobId) return;
+  await api("POST", `/api/jobs/${activeJobId}/cancel`);
+};
+
+$("quitBtn").onclick = async () => {
+  try { await api("POST", "/api/quit"); } catch (_) {}
+  document.body.innerHTML = '<div style="padding:40px;font-family:system-ui">pySedPack app stopped. You can close this tab.</div>';
+};
+
+$("saveJsonBtn").onclick = () => { window.location.href = "/api/export/config"; };
+
+$("importFileIn").onchange = async (e) => {
+  const f = e.target.files?.[0];
+  if (!f) return;
+  const fd = new FormData();
+  fd.append("file", f);
+  const res = await fetch("/api/import", { method: "POST", body: fd });
+  if (!res.ok) { toast("Import failed", true); return; }
+  ST = await res.json();
+  player.meta = null;
+  updateTopBar();
+  renderRail();
+  renderCurrentView();
+  renderSidePanel();
+  toast(`Loaded ${f.name}`);
+};
+
+$("addGrainBtn").onclick = async () => {
+  ST.config.grains.push({
+    name: `grain_${ST.config.grains.length + 1}`,
+    fraction: 0.2,
+    d50_um: 200.0,
+    sorting_phi: 0.3,
+    shape: "sphere",
+    density_kg_m3: 2650.0,
+    youngs_gpa: 70.0,
+    friction: 0.5,
+    ductile_mode: "none",
+    yield_mpa: null,
+  });
+  await pushConfig("Add grain population");
+  renderGrainsView();
+};
+
+$("tlZoomIn").onclick = () => tlEditor.setZoom(tlEditor.zoom + 0.25);
+$("tlZoomOut").onclick = () => tlEditor.setZoom(tlEditor.zoom - 0.25);
+
+// Circled (?) itemized help popovers (hover or click)
+const helpPop = $("helpPop");
+function showHelp(btn) {
+  const items = HELP_ITEMS[btn.dataset.help];
+  if (!items) return;
+  helpPop.innerHTML = "<ul>" + items.map((s) => `<li>${s}</li>`).join("") + "</ul>";
+  helpPop.hidden = false;
+  const rect = btn.getBoundingClientRect();
+  const top = Math.min(window.innerHeight - helpPop.offsetHeight - 10, rect.bottom + 6);
+  const left = Math.min(window.innerWidth - helpPop.offsetWidth - 10, Math.max(8, rect.left - 40));
+  helpPop.style.top = top + "px";
+  helpPop.style.left = left + "px";
+}
+document.addEventListener("click", (e) => {
+  const btn = e.target.closest?.(".qbtn");
+  if (btn) { e.stopPropagation(); showHelp(btn); }
+  else helpPop.hidden = true;
+});
+document.addEventListener("mouseover", (e) => {
+  const btn = e.target.closest?.(".qbtn");
+  if (btn) showHelp(btn);
+});
+document.addEventListener("mouseout", (e) => {
+  if (e.target.closest?.(".qbtn")) helpPop.hidden = true;
+});
+
+// Keyboard shortcuts Z / Y for Undo / Redo
+window.addEventListener("keydown", (e) => {
+  if (["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement?.tagName)) return;
+  if ((e.key === "z" || e.key === "Z") && !e.shiftKey && !$("undoBtn").disabled) {
+    e.preventDefault(); $("undoBtn").click();
+  } else if ((e.key === "y" || e.key === "Y" || ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "z")) && !$("redoBtn").disabled) {
+    e.preventDefault(); $("redoBtn").click();
+  }
+});
+
+// Boot
+async function boot() {
+  ST = await api("GET", "/api/state");
+  updateTopBar();
+  goStep(0);
+}
+boot();

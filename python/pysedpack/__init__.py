@@ -32,6 +32,15 @@ from .poroperm import (
     rumpf_gupte_permeability_m2,
 )
 from .simulation import Simulation, SimulationRun, gpu_info
+from .timeline import (
+    CompactionTrack,
+    FlowTrack,
+    SettlingTrack,
+    TimelineCancelled,
+    TimelineConfig,
+    VibrationTrack,
+    run_timeline,
+)
 from .snapshot import FrameData, SedpackReader, SedpackWriter, StaticHeader
 from .specs import (
     CompactionSchedule,
@@ -119,6 +128,13 @@ __all__ = [
     "SedpackReader",
     "Simulation",
     "SimulationRun",
+    "TimelineConfig",
+    "SettlingTrack",
+    "FlowTrack",
+    "VibrationTrack",
+    "CompactionTrack",
+    "TimelineCancelled",
+    "run_timeline",
     "FINNEY_RCP_POROSITY",
     "FINNEY_RCP_PACKING_FRACTION",
     "FINNEY_RCP_RANGE",

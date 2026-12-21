@@ -1,0 +1,357 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Larry Syu-Heng Lai
+"""FastAPI routes for the pySedPack local browser app."""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+from pathlib import Path
+from typing import Any
+
+from fastapi import Body, FastAPI, File, HTTPException, Query, Response, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from ..timeline import run_timeline
+from .jobs import Job, JobRunner
+from .state import AppState, _clean_float
+
+STATIC_DIR = Path(__file__).parent / "static"
+
+
+def _compute_poroperm_dict(state: AppState, *, use_pnm: bool = False) -> dict[str, Any]:
+    run = state.run
+    if run is None:
+        raise ValueError("Run a simulation first")
+    if run.container.mode == "2d":
+        areal = _clean_float(run.areal_void_fraction_2d())
+        return {
+            "mode": "2d",
+            "porosity": areal,
+            "specific_surface_m_inv": None,
+            "k_kozeny_carman_md": None,
+            "k_berg_md": None,
+            "k_rumpf_gupte_md": None,
+            "k_pnm_md": None,
+            "note": "2D mode reports areal void fraction (permeability requires 3D).",
+        }
+    g0 = state.config["grains"][0] if state.config.get("grains") else {"d50_um": 250.0, "sorting_phi": 0.0}
+    d50_m = float(g0.get("d50_um", 250.0)) * 1e-6
+    sorting_phi = float(g0.get("sorting_phi", 0.0))
+    pp = run.poroperm(d50_m=d50_m, sorting_phi=sorting_phi, use_pnm=use_pnm)
+    pnm_md = None
+    if pp.k_pnm_xyz_md is not None:
+        pnm_md = [round(_clean_float(v), 3) for v in pp.k_pnm_xyz_md]
+    return {
+        "mode": "3d",
+        "porosity": round(_clean_float(pp.porosity), 4),
+        "igv": round(_clean_float(pp.igv), 4),
+        "specific_surface_m_inv": round(_clean_float(pp.specific_surface_area_inv_m), 1),
+        "k_kozeny_carman_md": round(_clean_float(pp.k_kozeny_carman_md), 3),
+        "k_berg_md": round(_clean_float(pp.k_berg_md), 3) if pp.k_berg_md is not None else None,
+        "k_rumpf_gupte_md": round(_clean_float(pp.k_rumpf_gupte_md), 3) if pp.k_rumpf_gupte_md is not None else None,
+        "k_pnm_md": pnm_md,
+    }
+
+
+def register_routes(app: FastAPI, state: AppState, runner: JobRunner) -> None:
+    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    @app.get("/")
+    def index():
+        return FileResponse(STATIC_DIR / "index.html")
+
+    @app.get("/logo.png")
+    def logo():
+        return FileResponse(STATIC_DIR / "logo.png")
+
+    @app.get("/api/state")
+    def get_state():
+        return state.public_state()
+
+    @app.post("/api/preset/{name}")
+    def load_preset(name: str):
+        try:
+            state.load_preset(name)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        return state.public_state()
+
+    @app.post("/api/config")
+    def update_config(body: dict[str, Any] = Body(...)):
+        label = str(body.pop("_undo_label", "Edit settings"))
+        state.apply_config(body, label=label)
+        return state.public_state()
+
+    @app.post("/api/undo")
+    def undo():
+        lbl = state.do_undo()
+        if lbl is None:
+            raise HTTPException(400, "Nothing to undo")
+        return {"undone": lbl, "state": state.public_state()}
+
+    @app.post("/api/redo")
+    def redo():
+        lbl = state.do_redo()
+        if lbl is None:
+            raise HTTPException(400, "Nothing to redo")
+        return {"redone": lbl, "state": state.public_state()}
+
+    @app.post("/api/reset")
+    def reset():
+        state.reset_to_preset()
+        return state.public_state()
+
+    @app.post("/api/import")
+    async def import_file(file: UploadFile = File(...)):
+        raw = await file.read()
+        fname = (file.filename or "upload").lower()
+        if fname.endswith(".json"):
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except Exception as exc:
+                raise HTTPException(400, f"Invalid JSON: {exc}") from exc
+            state.apply_config(data, label=f"Import {file.filename}")
+            state.doc_label = f"Setup: {file.filename}"
+            return state.public_state()
+        if fname.endswith(".sedpack"):
+            dst = state.workdir / Path(file.filename or "upload.sedpack").name
+            dst.write_bytes(raw)
+            try:
+                state.load_sedpack_file(dst)
+                state.poroperm_result = _compute_poroperm_dict(state, use_pnm=False)
+            except Exception as exc:
+                raise HTTPException(400, f"Could not load .sedpack: {exc}") from exc
+            return state.public_state()
+        raise HTTPException(400, "Upload a .json setup file or a .sedpack snapshot")
+
+    @app.get("/api/export/config")
+    def export_config():
+        payload = json.dumps(state.config, indent=2).encode("utf-8")
+        return Response(
+            content=payload,
+            media_type="application/json",
+            headers={"Content-Disposition": 'attachment; filename="pysedpack_setup.json"'},
+        )
+
+    @app.post("/api/run")
+    def start_run(body: dict[str, Any] = Body(default={})):
+        sync = bool(body.get("sync", False))
+
+        def _work(job: Job) -> dict[str, Any]:
+            sim, tl = state.build_simulation()
+            snap_out = state.workdir / "latest_run.sedpack"
+
+            def _cb(sk: int, sK: int, n: int, N: int, msg: str) -> None:
+                job.update(sk, sK, n, N, msg)
+
+            run = run_timeline(
+                sim,
+                tl,
+                snapshot_path=snap_out,
+                progress_cb=_cb,
+                cancel_check=job.is_cancelled,
+            )
+            state.store_run(run)
+            try:
+                state.poroperm_result = _compute_poroperm_dict(state, use_pnm=False)
+            except Exception:
+                state.poroperm_result = None
+            return state.public_state()
+
+        job = runner.start("Simulate", _work, sync=sync)
+        return {"job": job.as_dict()}
+
+    @app.get("/api/jobs/{jid}")
+    def get_job(jid: str):
+        job = runner.get(jid)
+        if job is None:
+            raise HTTPException(404, f"Unknown job {jid}")
+        return job.as_dict()
+
+    @app.post("/api/jobs/{jid}/cancel")
+    def cancel_job(jid: str):
+        job = runner.cancel(jid)
+        if job is None:
+            raise HTTPException(404, f"Unknown job {jid}")
+        return job.as_dict()
+
+    @app.get("/api/frames/meta")
+    def frames_meta():
+        if state.frames_meta is None:
+            raise HTTPException(404, "No recorded frames yet")
+        return state.frames_meta
+
+    @app.get("/api/frames.bin")
+    def frames_bin():
+        if state.frames_bin is None:
+            raise HTTPException(404, "No recorded frames yet")
+        return Response(
+            content=state.frames_bin,
+            media_type="application/octet-stream",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.post("/api/poroperm")
+    def compute_poroperm(body: dict[str, Any] = Body(default={})):
+        use_pnm = bool(body.get("use_pnm", False))
+        try:
+            res = _compute_poroperm_dict(state, use_pnm=use_pnm)
+        except Exception as exc:
+            raise HTTPException(400, str(exc)) from exc
+        state.poroperm_result = res
+        return res
+
+    @app.get("/api/thin-section.png")
+    def thin_section_png(
+        axis: str = Query("y"),
+        pos_frac: float = Query(0.5, ge=0.05, le=0.95),
+    ):
+        if state.run is None:
+            raise HTTPException(404, "Run a simulation first")
+        try:
+            import matplotlib
+            matplotlib.use("Agg")
+            import matplotlib.pyplot as plt
+            from ..viz import plot_virtual_thin_section
+        except ImportError as exc:
+            raise HTTPException(501, "Needs: pip install matplotlib") from exc
+
+        run = state.run
+        c = run.container
+        extent_mm = {"x": c.width_mm, "y": c.depth_mm, "z": c.height_mm}.get(axis, c.depth_mm)
+        pos_m = float(pos_frac) * extent_mm * 1e-3
+        fig, _ax, _phi = plot_virtual_thin_section(
+            run.positions_m,
+            run.radii_m,
+            run.mat_ids,
+            polyhedra=run.polyhedra,
+            container_mm=(c.width_mm, c.depth_mm, c.height_mm),
+            slice_axis=axis,
+            slice_pos_m=pos_m,
+            grain_names=run.grain_names,
+        )
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", dpi=140, bbox_inches="tight")
+        plt.close(fig)
+        return Response(content=buf.getvalue(), media_type="image/png")
+
+    @app.get("/api/compaction-curve.png")
+    def compaction_curve_png():
+        if state.run is None or not state.run.compaction_history:
+            raise HTTPException(404, "No compaction history available")
+        try:
+            import matplotlib
+            matplotlib.use("Agg")
+            import matplotlib.pyplot as plt
+            from ..viz import plot_compaction_curve
+        except ImportError as exc:
+            raise HTTPException(501, "Needs: pip install matplotlib") from exc
+
+        hist = state.run.compaction_history
+        stress = [h["stress_mpa"] for h in hist]
+        poro = [h["porosity"] for h in hist]
+        fig, _ax = plot_compaction_curve(stress, poro, reference="paxton2002")
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", dpi=140, bbox_inches="tight")
+        plt.close(fig)
+        return Response(content=buf.getvalue(), media_type="image/png")
+
+    @app.post("/api/export/vtp")
+    def export_vtp_route():
+        if state.run is None:
+            raise HTTPException(404, "Run a simulation first")
+        out = state.exports_dir / "pysedpack_pack.vtp"
+        state.run.export_vtp(out)
+        return FileResponse(out, filename=out.name, media_type="application/xml")
+
+    @app.post("/api/export/sedpack")
+    def export_sedpack_route():
+        if state.run is None or state.run.snapshot_path is None or not Path(state.run.snapshot_path).is_file():
+            raise HTTPException(404, "No .sedpack snapshot available")
+        p = Path(state.run.snapshot_path)
+        return FileResponse(p, filename="pysedpack_run.sedpack", media_type="application/octet-stream")
+
+    @app.post("/api/export/csv")
+    def export_csv_route():
+        if state.frames_meta is None:
+            raise HTTPException(404, "No recorded frames yet")
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(["frame", "step", "timeline_t_s", "time_s", "stage", "porosity", "stress_mpa", "bed_height_mm", "platen_z_mm"])
+        for i, f in enumerate(state.frames_meta["frames"]):
+            w.writerow([i, f["step"], f["timeline_t_s"], f["time_s"], f["stage"], f["porosity"], f["stress_mpa"], f["bed_height_mm"], f["platen_z_mm"]])
+        return Response(
+            content=buf.getvalue().encode("utf-8"),
+            media_type="text/csv",
+            headers={"Content-Disposition": 'attachment; filename="pysedpack_timeseries.csv"'},
+        )
+
+    @app.post("/api/export/mp4")
+    def export_mp4_route(body: dict[str, Any] = Body(default={})):
+        if state.run is None or not state.run.frames:
+            raise HTTPException(404, "Run a simulation first")
+        view = str(body.get("view", "3d_and_2d"))
+        elev = float(body.get("elev", 24.0))
+        azim = float(body.get("azim", -62.0))
+        width = int(body.get("width", 1280))
+        height = int(body.get("height", 720))
+        fps = int(body.get("fps", 24))
+        slice_axis = str(body.get("slice_axis", "y"))
+
+        def _work(job: Job) -> dict[str, Any]:
+            job.update(1, 2, 1, 2, "Preparing MP4 export")
+            try:
+                import matplotlib
+                matplotlib.use("Agg")
+                from ..viz import export_animation
+            except ImportError as exc:
+                raise RuntimeError("MP4 export requires matplotlib (pip install matplotlib)") from exc
+
+            if job.is_cancelled():
+                from ..timeline import TimelineCancelled
+                raise TimelineCancelled("MP4 export cancelled")
+
+            run = state.run
+            assert run is not None
+            c = run.container
+            g0 = state.config["grains"][0] if state.config.get("grains") else {"d50_um": 250.0}
+            out = state.exports_dir / "pysedpack_animation.mp4"
+            job.update(2, 2, 1, 2, "Encoding 720p H.264 MP4")
+            export_animation(
+                run.frames,
+                out,
+                size=(width, height),
+                fps=fps,
+                crf=22,
+                container_mm=(c.width_mm, c.depth_mm, c.height_mm),
+                d50_m=float(g0.get("d50_um", 250.0)) * 1e-6,
+                grain_names=run.grain_names,
+                slice_axis=slice_axis,
+                view=view if view in ("2d", "3d_and_2d") else "2d",
+                elev=elev,
+                azim=azim,
+                max_frames=min(len(run.frames), 90),
+                workers=1,
+            )
+            return {"filename": out.name, "url": f"/api/exports/{out.name}", "bytes": out.stat().st_size}
+
+        job = runner.start("Export MP4", _work)
+        return {"job": job.as_dict()}
+
+    @app.get("/api/exports/{filename}")
+    def download_export(filename: str):
+        safe = Path(filename).name
+        p = state.exports_dir / safe
+        if not p.is_file():
+            raise HTTPException(404, "Export file not found")
+        return FileResponse(p, filename=safe)
+
+    @app.post("/api/quit")
+    def quit_app():
+        srv = getattr(app.state, "server", None)
+        if srv is not None:
+            srv.should_exit = True
+        return JSONResponse({"quitting": True})

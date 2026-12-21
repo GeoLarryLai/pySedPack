@@ -31,7 +31,7 @@ Install from a repository checkout:
 pip install .
 ```
 
-**Core dependency:** `numpy>=1.24`. pySedPack works on Python 3.10–3.14 on Windows, macOS (Intel and Apple Silicon) and Linux (x86_64 and aarch64). Prebuilt wheels are provided for each platform's Application Binary Interface (ABI).
+**Core dependencies:** `numpy>=1.24`, `fastapi>=0.110`, `uvicorn>=0.27`, `python-multipart>=0.0.9`. pySedPack works on Python 3.10–3.14 on Windows, macOS (Intel and Apple Silicon) and Linux (x86_64 and aarch64). Prebuilt wheels are provided for each platform's Application Binary Interface (ABI).
 
 **Optional add-ons**, each installed on its own line:
 
@@ -66,6 +66,20 @@ print("final porosity:", run.compaction_history[-1]["porosity"])
 # 3. Permeability from the voxelized pore space (Kozeny-Carman, Berg, Rumpf-Gupte)
 print(run.poroperm())
 ```
+
+## Interactive app
+
+```bash
+pysedpack-app  # opens the app in your browser
+```
+
+The local browser app walks through five steps:
+
+1. **Setup** — choose a preset (Mature Quartz, Mica Still, Mica Flowing) or open a JSON setup / `.sedpack` file, and set container and solver options.
+2. **Grains & Fluid** — edit grain populations, grading distribution (random, fining upward, coarsening upward, layered), and ambient fluid flow.
+3. **Simulate** — arrange Settling, Fluid Flow, Vibration, and Compaction tracks on an interactive multi-track timeline (supporting batch or continuous release) and run with live stage progress and Cancel.
+4. **Thin Section & Poro-Perm** — inspect virtual blue-epoxy thin sections, compaction curves, and permeability estimates (plus optional Pore Network Modeling), and export PNG, CSV, `.vtp`, or `.sedpack`.
+5. **Visual** — scrub smoothly forward and backward through simulation time in a 3D WebGL viewer with orbit/zoom/pan, synced 2D cross-section and monitoring curves, and 720p H.264 MP4 export.
 
 ## Command-Line Interface (CLI) Quickstart
 

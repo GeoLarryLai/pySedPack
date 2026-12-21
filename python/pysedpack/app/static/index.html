@@ -1,0 +1,211 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- Copyright (C) 2026 Larry Syu-Heng Lai -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>pySedPack</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" type="image/png" href="/static/logo.png">
+  <link rel="stylesheet" href="/static/app.css">
+  <script type="importmap">{"imports":{"three":"/static/vendor/three.module.min.js"}}</script>
+</head>
+<body>
+<header id="top">
+  <span class="brand" title="pySedPack">
+    <img src="/static/logo.png" alt="pySedPack" width="28" height="33">
+    <strong>pySedPack</strong>
+  </span>
+  <span class="doc" id="docLabel">Preset: Mature Quartz</span>
+  <div class="top-actions">
+    <button id="undoBtn" title="Undo (Z)" disabled>&#8630; Undo</button>
+    <button id="redoBtn" title="Redo (Y)" disabled>&#8631; Redo</button>
+    <button id="resetBtn" title="Reset current preset">&#8634; Reset</button>
+    <button id="quitBtn" class="ghost" title="Stop the app">Quit</button>
+  </div>
+</header>
+
+<nav id="rail" aria-label="Workflow steps">
+  <ol id="steps"></ol>
+</nav>
+
+<main id="main">
+  <!-- Tab 1: Setup -->
+  <section id="viewSetup" class="tab-view">
+    <div class="view-pad">
+      <div class="hero-row">
+        <img src="/static/logo.png" alt="pySedPack" width="64" height="75">
+        <div>
+          <h1>pySedPack</h1>
+          <p class="sub">Sediment deposition, compaction, thin-section and poro-perm simulation.</p>
+        </div>
+      </div>
+      <h3>Presets</h3>
+      <div id="presetCards" class="preset-grid"></div>
+      <h3>Project File</h3>
+      <div class="file-row">
+        <label class="btn-like" for="importFileIn">Open JSON or .sedpack</label>
+        <input id="importFileIn" type="file" accept=".json,.sedpack" hidden>
+        <button id="saveJsonBtn" type="button">Save setup JSON</button>
+        <span id="gpuStatus" class="status-chip"></span>
+      </div>
+    </div>
+  </section>
+
+  <!-- Tab 2: Grains & Fluid -->
+  <section id="viewGrains" class="tab-view" hidden>
+    <div class="view-pad">
+      <div class="sec-head">
+        <h3>Grain Populations</h3>
+        <button id="addGrainBtn" type="button">+ Add population</button>
+      </div>
+      <div class="table-wrap">
+        <table class="t" id="grainsTable">
+          <thead>
+            <tr>
+              <th>Name</th>
+              <th>Fraction</th>
+              <th>d50 (&mu;m)</th>
+              <th>Sort (&phi;)</th>
+              <th>Shape</th>
+              <th>Ductile <button type="button" class="qbtn" data-help="ductile">?</button></th>
+              <th>Yield (MPa)</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody id="grainsTbody"></tbody>
+        </table>
+      </div>
+      <div class="summary-grid" id="grainsFluidSummary"></div>
+    </div>
+  </section>
+
+  <!-- Tab 3: Simulate (Multi-Track Video-Editor Timeline) -->
+  <section id="viewTimeline" class="tab-view" hidden>
+    <div class="tl-shell">
+      <div class="tl-toolbar">
+        <span class="tl-title">Simulation Timeline <button type="button" class="qbtn" data-help="timeline">?</button></span>
+        <div class="tl-tools">
+          <label class="chk"><input type="checkbox" id="tlSnapChk" checked> Snap (0.01 s)</label>
+          <button type="button" id="tlZoomOut" title="Zoom out">&minus;</button>
+          <span id="tlZoomLabel" class="mute">100%</span>
+          <button type="button" id="tlZoomIn" title="Zoom in">+</button>
+          <span id="tlDurationReadout" class="tl-badge">Total: 0.28 s</span>
+        </div>
+      </div>
+      <div class="tl-canvas-wrap" id="tlCanvasWrap">
+        <div class="tl-ruler-row">
+          <div class="tl-corner">Tracks</div>
+          <div class="tl-ruler" id="tlRuler"></div>
+        </div>
+        <div class="tl-lanes" id="tlLanes"></div>
+        <div id="tlDragTip" class="tl-drag-tip" hidden></div>
+      </div>
+      <div class="tl-footer-bar">
+        <span class="mute">Drag clip body to move &middot; Drag edges to resize &middot; Alt for free drag &middot; Space toggles track</span>
+        <span id="tlValidStatus" class="status-chip ok"></span>
+      </div>
+    </div>
+  </section>
+
+  <!-- Tab 4: Thin Section & Poro-Perm -->
+  <section id="viewAnalysis" class="tab-view" hidden>
+    <div class="view-pad">
+      <div id="analysisEmpty" class="empty-box">Run a simulation in Step 3 to view thin sections and poro-perm metrics.</div>
+      <div id="analysisContent" hidden>
+        <div class="metrics-grid" id="poroMetrics"></div>
+        <div class="fig-grid">
+          <div class="fig-card">
+            <div class="fig-head"><span>Virtual Blue-Epoxy Thin Section</span><span id="thinMeta" class="mute"></span></div>
+            <div class="fig-body" id="thinSectionHost"><img id="thinSectionImg" alt="Virtual thin section"></div>
+          </div>
+          <div class="fig-card">
+            <div class="fig-head"><span>Compaction Curve vs Paxton (2002)</span><span id="compMeta" class="mute"></span></div>
+            <div class="fig-body" id="compCurveHost"><img id="compCurveImg" alt="Compaction curve"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Tab 5: Visual (Final Tab — Zero-Lag 3D Playback & MP4 Export) -->
+  <section id="viewVisual" class="tab-view" hidden>
+    <div class="vis-layout">
+      <div class="vis-top">
+        <div class="vis-stage" id="visStage">
+          <canvas id="visCanvas3d"></canvas>
+          <canvas id="visCanvas2dFull" hidden></canvas>
+          <div class="vis-hud-left">
+            <span id="visStageBadge" class="stage-pill">&#9679; Settling</span>
+            <span id="visTimeReadout" class="time-pill">t = 0.000 s &middot; Frame 1 / 1</span>
+          </div>
+          <div class="vis-hud-right">
+            <button type="button" id="visResetCam">Reset view</button>
+            <button type="button" id="visIsoCam">Iso</button>
+            <button type="button" id="visFrontCam">Front</button>
+            <button type="button" id="visTopCam">Top</button>
+          </div>
+          <div id="visEmpty" class="vis-empty">Run a simulation in Step 3 to play back the 3D sediment pack.</div>
+        </div>
+      </div>
+
+      <!-- Playback strip with 4 colored track bands -->
+      <div class="vis-playback">
+        <div class="pb-controls">
+          <button type="button" id="pbStepBack" title="Step back" aria-label="Step back"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 3v10"/><path d="M12 3L6 8l6 5V3z" fill="currentColor"/></svg></button>
+          <button type="button" id="pbPlayBtn" class="pb-play" title="Play / Pause" aria-label="Play">&#9654;</button>
+          <button type="button" id="pbStepFwd" title="Step forward" aria-label="Step forward"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v10"/><path d="M4 3l6 5-6 5V3z" fill="currentColor"/></svg></button>
+          <select id="pbSpeed" title="Playback speed">
+            <option value="0.5">0.5&times;</option>
+            <option value="1" selected>1&times;</option>
+            <option value="2">2&times;</option>
+          </select>
+        </div>
+        <div class="pb-scrubber-col">
+          <input type="range" id="pbSlider" min="0" max="0" value="0" step="1">
+          <div class="pb-track-bands" id="pbTrackBands"></div>
+        </div>
+        <div class="pb-readout" id="pbReadout">0.000 s</div>
+      </div>
+
+      <!-- Bottom synced mini 2D slice + live time-series curves -->
+      <div class="vis-bottom-strip">
+        <div class="mini-panel">
+          <div class="mini-head"><span>Live 2D Cross-Section</span><span id="miniSliceLabel" class="mute">y = 50%</span></div>
+          <canvas id="visMiniSlice" width="320" height="150"></canvas>
+        </div>
+        <div class="mini-panel grow">
+          <div class="mini-head"><span>Live Monitoring Curves (Porosity &middot; Stress &middot; Bed Height)</span><span id="miniCurveLabel" class="mute"></span></div>
+          <canvas id="visMiniCurves" width="640" height="150"></canvas>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<aside id="side">
+  <div class="head">
+    <h2 id="stepTitle">1 &middot; Setup</h2>
+    <button class="main" id="mainBtn" type="button">Continue to Grains &amp; Fluid</button>
+  </div>
+  <div class="body" id="stepBody"></div>
+</aside>
+
+<footer id="bar">
+  <span class="help" id="helpBar">Choose a preset or configure container and run settings.</span>
+  <span id="progTxt" class="prog-txt"></span>
+  <span class="prog" id="progBar"><i></i></span>
+  <button id="cancelJobBtn" type="button" class="danger-sm" hidden>Cancel</button>
+</footer>
+
+<footer class="app-credits" aria-label="Project credits and license">
+  <span>Project by Larry Syu-Heng Lai, PhD.</span>
+  <span>AGPL-3.0 or later license</span>
+</footer>
+
+<div id="helpPop" class="help-pop" hidden></div>
+<div id="toast"></div>
+
+<script type="module" src="/static/app.js"></script>
+</body>
+</html>

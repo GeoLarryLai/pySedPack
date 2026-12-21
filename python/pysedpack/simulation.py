@@ -462,6 +462,19 @@ class Simulation:
                     f"{len(nodes) * max(lay_c, 0)} inside the cylinder"
                 )
 
+        if dep.distribution_mode != "random":
+            if dep.distribution_mode == "fining_upward":
+                order = np.argsort(-np.asarray(pre_d_um), kind="stable")
+            elif dep.distribution_mode == "coarsening_upward":
+                order = np.argsort(np.asarray(pre_d_um), kind="stable")
+            elif dep.distribution_mode == "layered":
+                order = np.argsort(np.asarray(pre_mid), kind="stable")
+            else:
+                order = np.arange(self.n_grains)
+            rain_slot_override = np.empty(self.n_grains, dtype=int)
+            for slot, gi in enumerate(order):
+                rain_slot_override[int(gi)] = slot
+
         radii_dim: list[float] = []
         mat_ids: list[int] = []
         poly_habits: list[str] = []

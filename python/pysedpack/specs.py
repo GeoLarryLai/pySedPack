@@ -349,6 +349,17 @@ class DepositConfig:
     rain_velocity: Literal["ferguson_church", "zero"] = "ferguson_church"
     soften_settling: bool = True
     target_overlap_ratio: float = 1e-3
+    distribution_mode: Literal["random", "fining_upward", "coarsening_upward", "layered"] = "random"
+    release_mode: Literal["batch", "continuous"] = "batch"
+    release_rate_per_s: Optional[float] = None
+
+    def __post_init__(self) -> None:
+        if self.distribution_mode not in ("random", "fining_upward", "coarsening_upward", "layered"):
+            raise ValueError(f"Unsupported distribution_mode: {self.distribution_mode!r}")
+        if self.release_mode not in ("batch", "continuous"):
+            raise ValueError(f"Unsupported release_mode: {self.release_mode!r}")
+        if self.release_rate_per_s is not None and self.release_rate_per_s <= 0.0:
+            raise ValueError(f"release_rate_per_s must be > 0, got {self.release_rate_per_s}")
 
 
 @dataclass(frozen=True)
