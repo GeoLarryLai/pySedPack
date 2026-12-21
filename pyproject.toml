@@ -1,0 +1,22 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "pysedpack"
+version = "0.1.0"
+description = "Sediment granular deposition, compaction, and poroperm simulation"
+license = { text = "AGPL-3.0-or-later" }
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+]
+
+[project.scripts]
+pysedpack = "pysedpack.cli:main"
+
+[tool.maturin]
+manifest-path = "crates/pysedpack-py/Cargo.toml"
+module-name = "pysedpack._core"
+python-source = "python"
+features = ["pyo3/extension-module"]

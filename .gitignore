@@ -1,0 +1,23 @@
+# Build & Rust
+/target/
+Cargo.lock
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.so
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+
+# Simulation & media outputs
+*.sedpack
+*.vtp
+*.pkl
+*.mp4
+*.png
+
+# OS
+.DS_Store

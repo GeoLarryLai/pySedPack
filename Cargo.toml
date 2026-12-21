@@ -1,0 +1,16 @@
+[workspace]
+members = [
+    "crates/pysedpack-core",
+    "crates/pysedpack-gpu",
+    "crates/pysedpack-py",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+
+[profile.release]
+opt-level = 3
+lto = "thin"

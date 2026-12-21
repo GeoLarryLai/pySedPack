@@ -1,0 +1,13 @@
+[package]
+name = "pysedpack-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "wgpu compute backend for pySedPack (Phase 1)"
+
+[dependencies]
+pysedpack-core = { path = "../pysedpack-core" }
+wgpu = "24"
+naga = { version = "24", features = ["wgsl-in"] }
+bytemuck = { version = "1.21", features = ["derive"] }
+pollster = "0.4"
