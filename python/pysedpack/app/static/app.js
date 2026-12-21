@@ -449,7 +449,7 @@ function renderSidePanel() {
            <div class="row"><label>Depth (mm)</label><input id="sD" type="number" step="0.1" min="0.5" value="${s.depth_mm}"></div>`
       }
       <div class="row"><label>Height (mm)</label><input id="sH" type="number" step="0.2" min="1" value="${s.height_mm}"></div>
-      <div class="row"><label>Lateral walls</label><select id="sLat">${["fixed","periodic","open"].map((l)=>`<option value="${l}" ${s.lateral===l?"selected":""}>${l}</option>`).join("")}</select></div>
+      <div class="row"><label>Lateral walls</label><select id="sLat">${[["fixed","Fixed walls"],["periodic","Periodic (X & Y)"],["periodic_x","Channel (Periodic X, Solid Y banks)"],["open","Open"]].map(([v,lbl])=>`<option value="${v}" ${s.lateral===v?"selected":""}>${lbl}</option>`).join("")}</select></div>
       <h3>Solver</h3>
       <div class="row"><label>Grains</label><input id="sN" type="number" step="20" min="20" max="5000" value="${s.n_grains}"></div>
       <div class="row"><label>Seed</label><input id="sSeed" type="number" step="1" value="${s.seed}"></div>

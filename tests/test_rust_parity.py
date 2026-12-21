@@ -136,7 +136,7 @@ def test_finney_rcp_porosity_smoke(tmp_path: Path) -> None:
     box = psp.Container.box(width_mm=1.75, depth_mm=1.75, height_mm=4.5, lateral="periodic")
     sim = psp.Simulation(grains=[qtz], container=box, fluid=psp.FluidSpec.vacuum(), n_grains=180, precision="f32", seed=42)
     run = sim.run(
-        deposit=psp.DepositConfig(rain_velocity="zero", soften_settling=True, target_overlap_ratio=5e-3),
+        deposit=psp.DepositConfig(rain_velocity="zero", soften_settling=True, target_overlap_ratio=5e-3, max_soften_factor=None),
         n_steps=16000,
         snapshot_path=tmp_path / "finney_smoke.sedpack",
         snapshot_every=4000,

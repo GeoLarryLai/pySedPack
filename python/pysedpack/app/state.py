@@ -475,7 +475,8 @@ class AppState:
                 fv_arr = np.zeros((n_frames, total_fv, 3), dtype="<f4")
                 w_mm = float(run.container.width_mm)
                 d_mm = float(run.container.depth_mm)
-                per = run.container.lateral == "periodic"
+                per_x = run.container.lateral in ("periodic", "periodic_x")
+                per_y = run.container.lateral == "periodic"
                 for fi, fr in enumerate(frames):
                     pg = fr.get("polyhedra")
                     if pg is None:
@@ -489,12 +490,12 @@ class AppState:
                         nv = v_counts[idx_k]
                         if j < n_pf and (o_m[j + 1] - o_m[j]) == nv:
                             vj = v_m[o_m[j]:o_m[j + 1]].copy()
-                            if per:
+                            if per_x or per_y:
                                 cx, cy = float(c_m[j, 0]), float(c_m[j, 1])
-                                wx = (cx % w_mm) if w_mm > 0 else cx
-                                wy = (cy % d_mm) if d_mm > 0 else cy
-                                vj[:, 0] += wx - cx
-                                vj[:, 1] += wy - cy
+                                if per_x and w_mm > 0:
+                                    vj[:, 0] += (cx % w_mm) - cx
+                                if per_y and d_mm > 0:
+                                    vj[:, 1] += (cy % d_mm) - cy
                             fv_arr[fi, cur_v:cur_v + nv] = vj
                         cur_v += nv
                 fv_bytes = fv_arr.tobytes()

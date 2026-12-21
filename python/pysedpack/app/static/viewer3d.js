@@ -530,7 +530,8 @@ export class VisualPlayer {
     const c = this.meta.container;
     const W = c.width_mm || 2.4;
     const D = c.depth_mm || 2.4;
-    const periodic = c.lateral === "periodic";
+    const perX = c.lateral === "periodic" || c.lateral === "periodic_x";
+    const perY = c.lateral === "periodic";
     const halfW = W * 0.5;
     const halfD = D * 0.5;
     const s = this.stride;
@@ -549,9 +550,9 @@ export class VisualPlayer {
         arr[m] = r; arr[m + 1] = 0; arr[m + 2] = 0; arr[m + 3] = 0;
         arr[m + 4] = 0; arr[m + 5] = r; arr[m + 6] = 0; arr[m + 7] = 0;
         arr[m + 8] = 0; arr[m + 9] = 0; arr[m + 10] = r; arr[m + 11] = 0;
-        arr[m + 12] = _wrapPos(fd[o], W, periodic) - halfW;
+        arr[m + 12] = _wrapPos(fd[o], W, perX) - halfW;
         arr[m + 13] = fd[o + 2];
-        arr[m + 14] = halfD - _wrapPos(fd[o + 1], D, periodic);
+        arr[m + 14] = halfD - _wrapPos(fd[o + 1], D, perY);
         arr[m + 15] = 1;
       }
       this.instancedMesh.instanceMatrix.needsUpdate = true;
@@ -591,8 +592,8 @@ export class VisualPlayer {
           mesh.position.set(0, 0, 0);
           mesh.quaternion.set(0, 0, 0, 1);
         } else {
-          const xw = _wrapPos(fd[o], W, periodic);
-          const yw = _wrapPos(fd[o + 1], D, periodic);
+          const xw = _wrapPos(fd[o], W, perX);
+          const yw = _wrapPos(fd[o + 1], D, perY);
           const zw = fd[o + 2];
           mesh.position.set(xw - halfW, zw, halfD - yw);
           if (hasQuat) {
@@ -698,7 +699,8 @@ export class VisualPlayer {
     const W = c.width_mm || 2.4;
     const D = c.depth_mm || 2.4;
     const H = c.height_mm || 5.0;
-    const periodic = c.lateral === "periodic";
+    const perX = c.lateral === "periodic" || c.lateral === "periodic_x";
+    const perY = c.lateral === "periodic";
     const ax = this.opts.sliceAxis;
     const axIdx = ax === "x" ? 0 : ax === "y" ? 1 : 2;
     const uIdx = ax === "x" ? 1 : 0;
@@ -742,8 +744,8 @@ export class VisualPlayer {
       for (let i = 0; i < this.polyStart; i++) {
         const o = base + i * s;
         if (fd[o + 4] < 0.5) continue;
-        const x = _wrapPos(fd[o], W, periodic);
-        const y = _wrapPos(fd[o + 1], D, periodic);
+        const x = _wrapPos(fd[o], W, perX);
+        const y = _wrapPos(fd[o + 1], D, perY);
         const z = fd[o + 2];
         const r = this.radii[i];
         const coord = ax === "x" ? x : ax === "y" ? y : z;
@@ -773,8 +775,8 @@ export class VisualPlayer {
           const spec = pm.meshes[j];
           if (!spec.v || spec.v.length < 12 || !spec.e || spec.e.length < 6) continue;
 
-          const cx = _wrapPos(fd[o], W, periodic);
-          const cy = _wrapPos(fd[o + 1], D, periodic);
+          const cx = _wrapPos(fd[o], W, perX);
+          const cy = _wrapPos(fd[o + 1], D, perY);
           const cz = fd[o + 2];
           // Quick bounding reject
           const cCoord = axIdx === 0 ? cx : axIdx === 1 ? cy : cz;

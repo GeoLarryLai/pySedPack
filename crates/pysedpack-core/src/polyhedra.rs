@@ -1456,7 +1456,11 @@ impl<R: Real> PolyhedronSystem<R> {
         self.pending_torque.resize(n_b, [R::ZERO; 3]);
         let container = world.container;
         let z_locked_2d = matches!(container, ContainerShape::Box { z_locked_2d: true, .. });
-        let periodic = matches!(container, ContainerShape::Box { lateral: BoundaryMode::Periodic, .. });
+        let (per_x, per_y) = match container {
+            ContainerShape::Box { lateral: BoundaryMode::Periodic, .. } => (true, !z_locked_2d),
+            ContainerShape::Box { lateral: BoundaryMode::PeriodicX, .. } => (true, false),
+            _ => (false, false),
+        };
         let (pw, pd) = match container {
             ContainerShape::Box { width, depth, .. } => (width, depth),
             _ => (R::ZERO, R::ZERO),
@@ -1473,12 +1477,14 @@ impl<R: Real> PolyhedronSystem<R> {
                 }
                 let sp = world.position(s);
                 let mut spos = [R::from_f64(sp[0]), R::from_f64(sp[1]), R::from_f64(sp[2])];
-                if periodic {
+                if per_x || per_y {
                     let wrap = |d: R, l: R| -> R {
                         if l > R::ZERO { R::ZERO - l * R::from_f64((d / l).to_f64().round()) } else { R::ZERO }
                     };
-                    spos[0] = spos[0] + wrap(spos[0] - self.bodies[k].pos[0], pw);
-                    if !z_locked_2d {
+                    if per_x {
+                        spos[0] = spos[0] + wrap(spos[0] - self.bodies[k].pos[0], pw);
+                    }
+                    if per_y {
                         spos[1] = spos[1] + wrap(spos[1] - self.bodies[k].pos[1], pd);
                     }
                 }
@@ -1612,16 +1618,16 @@ impl<R: Real> PolyhedronSystem<R> {
             if let ContainerShape::Box {
                 width,
                 depth,
-                lateral: BoundaryMode::Periodic,
+                lateral,
                 ..
             } = *container
             {
-                if width > R::ZERO {
+                if matches!(lateral, BoundaryMode::Periodic | BoundaryMode::PeriodicX) && width > R::ZERO {
                     let x = b.pos[0].to_f64();
                     let w = width.to_f64();
                     b.pos[0] = R::from_f64(x.rem_euclid(w));
                 }
-                if !z_locked_2d && depth > R::ZERO {
+                if lateral == BoundaryMode::Periodic && !z_locked_2d && depth > R::ZERO {
                     let y = b.pos[1].to_f64();
                     let d = depth.to_f64();
                     b.pos[1] = R::from_f64(y.rem_euclid(d));
@@ -1730,6 +1736,8 @@ impl<R: Real> PolyhedronSystem<R> {
                                     p_xp[0] - width, p_xp, dt, &mut max_ov_ratio,
                                 );
                             }
+                        }
+                        if matches!(lateral, BoundaryMode::Fixed | BoundaryMode::PeriodicX) {
                             let p_ym = b.support_world([R::ZERO, -R::ONE, R::ZERO]);
                             if p_ym[1] < R::ZERO {
                                 let _ = Self::apply_wall_contact(
@@ -1827,7 +1835,8 @@ impl<R: Real> PolyhedronSystem<R> {
         // 4. Pairwise GJK/EPA contacts (L1-resident bounding-sphere broadphase, zero-clone fast path)
         let n_bodies = self.bodies.len();
         let periodic_box = match *container {
-            ContainerShape::Box { width, depth, lateral: BoundaryMode::Periodic, .. } => Some((width, depth)),
+            ContainerShape::Box { width, depth, lateral: BoundaryMode::Periodic, .. } => Some((width, Some(depth))),
+            ContainerShape::Box { width, lateral: BoundaryMode::PeriodicX, .. } => Some((width, None)),
             _ => None,
         };
         let bounds: Vec<([R; 3], R, bool)> = self.bodies
@@ -1848,14 +1857,16 @@ impl<R: Real> PolyhedronSystem<R> {
                 // Minimum-image shift for periodic lateral boundaries.
                 let mut shift = [R::ZERO; 3];
                 let mut shifted = false;
-                if let Some((width, depth)) = periodic_box {
+                if let Some((width, depth_opt)) = periodic_box {
                     if width > R::ZERO {
                         let s0 = R::ZERO - width * R::from_f64(((pj_raw[0] - pi[0]) / width).to_f64().round());
                         if s0 != R::ZERO { shift[0] = s0; shifted = true; }
                     }
-                    if !z_locked_2d && depth > R::ZERO {
-                        let s1 = R::ZERO - depth * R::from_f64(((pj_raw[1] - pi[1]) / depth).to_f64().round());
-                        if s1 != R::ZERO { shift[1] = s1; shifted = true; }
+                    if let Some(depth) = depth_opt {
+                        if !z_locked_2d && depth > R::ZERO {
+                            let s1 = R::ZERO - depth * R::from_f64(((pj_raw[1] - pi[1]) / depth).to_f64().round());
+                            if s1 != R::ZERO { shift[1] = s1; shifted = true; }
+                        }
                     }
                 }
                 let pj = if shifted { v_add(pj_raw, shift) } else { pj_raw };

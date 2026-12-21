@@ -56,7 +56,7 @@ def _run_case(*, bend: bool, flatten: bool, n_grains: int = 36):
         seed=42,
     )
     tl = TimelineConfig(
-        settling=SettlingTrack(enabled=True, t_start=0.0, t_end=0.14, distribution_mode="random", release_mode="batch"),
+        settling=SettlingTrack(enabled=True, t_start=0.0, t_end=0.14, distribution_mode="random", release_mode="batch", max_soften_factor=None),
         flow=FlowTrack(enabled=False, t_start=0.0, t_end=0.14),
         vibration=VibrationTrack(enabled=False, t_start=0.14, t_end=0.16),
         compaction=CompactionTrack(enabled=True, t_start=0.14, t_end=0.22, target_stress_mpa=45.0, ramp_steps=30),

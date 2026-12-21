@@ -46,6 +46,7 @@ class SettlingTrack:
     rain_velocity: Literal["ferguson_church", "zero"] = "ferguson_church"
     soften_settling: bool = True
     target_overlap_ratio: float = 0.012
+    max_soften_factor: Optional[float] = 1000.0
     distribution_mode: Literal["random", "fining_upward", "coarsening_upward", "layered"] = "random"
     release_mode: Literal["batch", "continuous"] = "continuous"
     release_rate_per_s: Optional[float] = None
@@ -59,6 +60,8 @@ class SettlingTrack:
             raise ValueError(f"Invalid release_mode: {self.release_mode!r}")
         if self.release_rate_per_s is not None and self.release_rate_per_s <= 0.0:
             raise ValueError("release_rate_per_s must be > 0")
+        if self.max_soften_factor is not None and self.max_soften_factor < 1.0:
+            raise ValueError("max_soften_factor must be >= 1.0 or None")
 
 
 @dataclass
@@ -102,7 +105,7 @@ class CompactionTrack:
     target_stress_mpa: float = 50.0
     platen_angle_deg: float = 0.0
     mode: Literal["confined", "unconfined"] = "confined"
-    ramp_steps: int = 60
+    ramp_steps: int = 240
 
     def validate(self) -> None:
         if self.enabled and (self.t_start < 0.0 or self.t_end <= self.t_start):
@@ -117,7 +120,7 @@ class TimelineConfig:
     flow: FlowTrack = field(default_factory=FlowTrack)
     vibration: VibrationTrack = field(default_factory=VibrationTrack)
     compaction: CompactionTrack = field(default_factory=CompactionTrack)
-    target_frames: int = 72
+    target_frames: int = 120
     max_steps_per_stage: int = 250000
 
     def validate(self) -> None:
@@ -159,7 +162,7 @@ class TimelineConfig:
             flow=FlowTrack(**data.get("flow", {})),
             vibration=VibrationTrack(**data.get("vibration", {})),
             compaction=CompactionTrack(**data.get("compaction", {})),
-            target_frames=int(data.get("target_frames", 72)),
+            target_frames=int(data.get("target_frames", 120)),
             max_steps_per_stage=int(data.get("max_steps_per_stage", 250000)),
         )
 
@@ -558,12 +561,13 @@ def run_timeline(
         rain_velocity=st.rain_velocity,
         soften_settling=st.soften_settling,
         target_overlap_ratio=st.target_overlap_ratio,
+        max_soften_factor=st.max_soften_factor,
         distribution_mode=st.distribution_mode,
         release_mode=st.release_mode,
         release_rate_per_s=st.release_rate_per_s,
     )
 
-    eng, units = sim._build_engine(dep.soften_settling, dep.target_overlap_ratio)
+    eng, units = sim._build_engine(dep.soften_settling, dep.target_overlap_ratio, dep.max_soften_factor)
     rng = np.random.default_rng(sim.seed)
 
     is_2d = sim.container.mode == "2d"
@@ -1017,7 +1021,7 @@ def run_timeline(
                 if target_scale > 1.0:
                     c_fac = 0.08 if bent_specs else 0.15
                     ramp_dt = c_fac * eng.critical_dt() / math.sqrt(target_scale)
-                    eng.ramp_stiffness(target_scale, timeline.compaction.ramp_steps, ramp_dt, 0.03 if bent_specs else 0.02)
+                    eng.ramp_stiffness(target_scale, timeline.compaction.ramp_steps, ramp_dt, 0.50)
                     dt = c_fac * eng.critical_dt()
                     eff_stiff_scale = target_scale
 

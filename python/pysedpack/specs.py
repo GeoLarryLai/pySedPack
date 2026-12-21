@@ -315,7 +315,7 @@ class Container:
     depth_mm: float = 3.5
     height_mm: float = 6.0
     radius_mm: Optional[float] = None
-    lateral: Literal["fixed", "periodic", "open"] = "periodic"
+    lateral: Literal["fixed", "periodic", "periodic_x", "open"] = "periodic"
     mode: Literal["3d", "2d"] = "3d"
 
     def __post_init__(self) -> None:
@@ -334,7 +334,7 @@ class Container:
         width_mm: float = 3.5,
         depth_mm: float = 3.5,
         height_mm: float = 6.0,
-        lateral: Literal["fixed", "periodic", "open"] = "periodic",
+        lateral: Literal["fixed", "periodic", "periodic_x", "open"] = "periodic",
         mode: Literal["3d", "2d"] = "3d",
     ) -> "Container":
         return cls(
@@ -388,6 +388,7 @@ class DepositConfig:
     rain_velocity: Literal["ferguson_church", "zero"] = "ferguson_church"
     soften_settling: bool = True
     target_overlap_ratio: float = 1e-3
+    max_soften_factor: Optional[float] = 1000.0
     distribution_mode: Literal["random", "fining_upward", "coarsening_upward", "layered"] = "random"
     release_mode: Literal["batch", "continuous"] = "batch"
     release_rate_per_s: Optional[float] = None
@@ -399,6 +400,8 @@ class DepositConfig:
             raise ValueError(f"Unsupported release_mode: {self.release_mode!r}")
         if self.release_rate_per_s is not None and self.release_rate_per_s <= 0.0:
             raise ValueError(f"release_rate_per_s must be > 0, got {self.release_rate_per_s}")
+        if self.max_soften_factor is not None and self.max_soften_factor < 1.0:
+            raise ValueError(f"max_soften_factor must be >= 1.0 or None, got {self.max_soften_factor}")
 
 
 @dataclass(frozen=True)

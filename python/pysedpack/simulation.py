@@ -239,9 +239,15 @@ class Simulation:
             return units.to_dim_stress_mpa(s_mpa)
         return (s_mpa * 1e6) / (self.grains[0].youngs_gpa * 1e9)
 
-    def _build_engine(self, soften_settling: bool, target_overlap_ratio: float) -> tuple[Any, UnitSystem]:
+    def _build_engine(
+        self,
+        soften_settling: bool,
+        target_overlap_ratio: float,
+        max_soften_factor: Optional[float] = 1000.0,
+    ) -> tuple[Any, UnitSystem]:
         g0 = self.grains[0]
         if soften_settling:
+            e_real_pa = g0.youngs_gpa * 1e9
             e_ref_pa = auto_softened_modulus(
                 d50_m=g0.d50_um * 1e-6,
                 rho_s=g0.density_kg_m3,
@@ -250,6 +256,9 @@ class Simulation:
                 target_overlap_ratio=target_overlap_ratio,
                 poisson=g0.poisson,
             )
+            if max_soften_factor is not None and max_soften_factor > 0.0:
+                e_ref_pa = max(e_ref_pa, e_real_pa / float(max_soften_factor))
+            e_ref_pa = min(e_ref_pa, e_real_pa)
             units = UnitSystem(l0_m=g0.d50_um * 1e-6, rho0_kg_m3=g0.density_kg_m3, e0_pa=e_ref_pa)
         else:
             units = self.units
@@ -352,7 +361,7 @@ class Simulation:
         stage, time, platen height, stress) every this many steps in `run.frames`.
         """
         dep = deposit if deposit is not None else DepositConfig()
-        eng, units = self._build_engine(dep.soften_settling, dep.target_overlap_ratio)
+        eng, units = self._build_engine(dep.soften_settling, dep.target_overlap_ratio, dep.max_soften_factor)
 
         rng = np.random.default_rng(self.seed)
         w_dim = units.to_dim_length_mm(self.container.width_mm)
@@ -835,7 +844,7 @@ class Simulation:
                     target_scale = max(units.to_dim_stress_gpa(g0.youngs_gpa), 1.0)
                     if target_scale > 1.0:
                         ramp_dt = 0.15 * eng.critical_dt() / math.sqrt(target_scale)
-                        eng.ramp_stiffness(target_scale, compact.ramp_steps, ramp_dt, 0.02)
+                        eng.ramp_stiffness(target_scale, max(compact.ramp_steps, 200), ramp_dt, 0.40)
                         dt = 0.15 * eng.critical_dt()
                         eff_stiff_scale = target_scale
 

@@ -328,6 +328,7 @@ pub enum BoundaryMode {
     #[default]
     Fixed,
     Periodic,
+    PeriodicX,
     Open,
 }
 

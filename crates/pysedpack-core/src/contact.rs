@@ -540,7 +540,7 @@ pub fn eval_wall_contacts<R: Real>(
                 zero_history(&mut wall_hist[WALL_X_MAX]);
             }
 
-            if !z2d && matches!(lateral, BoundaryMode::Fixed) && periodic_y.is_none() {
+            if !z2d && matches!(lateral, BoundaryMode::Fixed | BoundaryMode::PeriodicX) && periodic_y.is_none() {
                 // 2D: y is vertical; the y = 0 floor is handled by slot 0 and the y = depth face is the open top.
                 let delta_y0 = R::from_f64(r_f64 - pos[1]);
                 eval_single_wall(

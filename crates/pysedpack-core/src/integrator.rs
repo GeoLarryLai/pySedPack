@@ -707,6 +707,63 @@ impl<R: Real> SimEngine<R> {
         }
 
         self.world.stiffness_scale = target_scale;
+
+        // Post-ramp quasi-static relaxation: zero residual upward rebound velocities
+        // and run a brief heavily-damped settle under gravity before compaction platen placement.
+        if apply_damping {
+            self.zero_velocities();
+            let settle_steps = (n_steps / 4).clamp(40, 60);
+            let settle_damp = R::from_f64(0.50); // 50% velocity damping per step
+            for _ in 0..settle_steps {
+                self.step_once(dt);
+                let n = self.world.cell.len();
+                for i in 0..n {
+                    if self.world.active[i] == 0 {
+                        continue;
+                    }
+                    if self.world.inv_mass[i] > R::ZERO {
+                        self.world.vel[i][0] = self.world.vel[i][0] * settle_damp;
+                        self.world.vel[i][1] = self.world.vel[i][1] * settle_damp;
+                        self.world.vel[i][2] = self.world.vel[i][2] * settle_damp;
+                    }
+                    if self.world.inv_inertia[i] > R::ZERO {
+                        self.world.omega[i][0] = self.world.omega[i][0] * settle_damp;
+                        self.world.omega[i][1] = self.world.omega[i][1] * settle_damp;
+                        self.world.omega[i][2] = self.world.omega[i][2] * settle_damp;
+                    }
+                }
+                for b in &mut self.polyhedra.bodies {
+                    if !b.active {
+                        continue;
+                    }
+                    if b.inv_mass > R::ZERO {
+                        b.vel[0] = b.vel[0] * settle_damp;
+                        b.vel[1] = b.vel[1] * settle_damp;
+                        b.vel[2] = b.vel[2] * settle_damp;
+                    }
+                    b.omega[0] = b.omega[0] * settle_damp;
+                    b.omega[1] = b.omega[1] * settle_damp;
+                    b.omega[2] = b.omega[2] * settle_damp;
+                }
+            }
+            self.zero_velocities();
+        }
+    }
+
+    pub fn zero_velocities(&mut self) {
+        let n = self.world.cell.len();
+        for i in 0..n {
+            self.world.vel[i] = [R::ZERO; 3];
+            self.world.omega[i] = [R::ZERO; 3];
+        }
+        for b in &mut self.polyhedra.bodies {
+            b.vel = [R::ZERO; 3];
+            b.omega = [R::ZERO; 3];
+        }
+        for c in &mut self.clumps.clumps {
+            c.vel = [0.0; 3];
+            c.omega_world = [0.0; 3];
+        }
     }
 
     /// Bed-averaged Love-Weber contact stress tensor of the true polyhedra, compression-positive,

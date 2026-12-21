@@ -121,13 +121,16 @@ fn build_engine<R: Real>(
     skin: f64,
 ) -> SimEngine<R> {
     let lattice = Lattice::<R>::new(lattice_k);
-    let (periodic_x, periodic_y) = if lateral == BoundaryMode::Periodic {
-        (
+    let (periodic_x, periodic_y) = match lateral {
+        BoundaryMode::Periodic => (
             Some(PeriodicAxis::new(width, &lattice)),
             Some(PeriodicAxis::new(depth, &lattice)),
-        )
-    } else {
-        (None, None)
+        ),
+        BoundaryMode::PeriodicX => (
+            Some(PeriodicAxis::new(width, &lattice)),
+            None,
+        ),
+        _ => (None, None),
     };
     let container = ContainerShape::Box {
         width: R::from_f64(width),
@@ -486,6 +489,7 @@ fn build_gpu_params(e: &SimEngine<f32>, dt: f32) -> pysedpack_gpu::buffers::GpuS
                 BoundaryMode::Fixed => 0u32,
                 BoundaryMode::Periodic => 1u32,
                 BoundaryMode::Open => 2u32,
+                BoundaryMode::PeriodicX => 3u32,
             };
             (width, depth, height, lf, u32::from(z_locked_2d))
         }
@@ -746,11 +750,12 @@ impl PyEngine {
         }
         let mode = match lateral {
             "periodic" => BoundaryMode::Periodic,
+            "periodic_x" => BoundaryMode::PeriodicX,
             "fixed" => BoundaryMode::Fixed,
             "open" => BoundaryMode::Open,
             other => {
                 return Err(PyValueError::new_err(format!(
-                    "unknown lateral mode '{other}' (expected 'periodic', 'fixed' or 'open')"
+                    "unknown lateral mode '{other}' (expected 'periodic', 'periodic_x', 'fixed' or 'open')"
                 )))
             }
         };
@@ -1038,7 +1043,8 @@ impl PyEngine {
                     || e.world.fluid.enabled
                     || e.fluid_field.as_ref().is_some_and(|f| f.enabled)
                     || e.compaction_platen.is_some()
-                    || matches!(e.world.container, pysedpack_core::state::ContainerShape::Cylinder { .. });
+                    || matches!(e.world.container, pysedpack_core::state::ContainerShape::Cylinder { .. })
+                    || matches!(e.world.container, pysedpack_core::state::ContainerShape::Box { lateral: BoundaryMode::PeriodicX, .. });
                 if !cpu_only_features
                     && pysedpack_gpu::should_use_gpu(
                         self.backend_choice,
@@ -1449,6 +1455,14 @@ impl PyEngine {
             }
         }
         Ok(())
+    }
+
+    fn zero_velocities(&mut self) {
+        self.gpu_engine = None;
+        match &mut self.inner {
+            EngineInner::CpuF32(e) => e.zero_velocities(),
+            EngineInner::CpuF64(e) => e.zero_velocities(),
+        }
     }
 
     fn positions_abs(&self) -> Vec<[f64; 3]> {

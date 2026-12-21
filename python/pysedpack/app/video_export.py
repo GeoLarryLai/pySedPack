@@ -273,13 +273,17 @@ def _grain_colors(
     return [MAT_HEX[int(m) % len(MAT_HEX)] for m in mat_ids]
 
 
-def _wrap_periodic(pos_mm: np.ndarray, w_mm: float, d_mm: float, periodic: bool) -> np.ndarray:
+def _wrap_periodic(pos_mm: np.ndarray, w_mm: float, d_mm: float, periodic: bool | str) -> np.ndarray:
     if not periodic or pos_mm.shape[0] == 0:
         return pos_mm
+    per_x = periodic is True or periodic in ("periodic", "periodic_x")
+    per_y = periodic is True or periodic == "periodic"
+    if not (per_x or per_y):
+        return pos_mm
     out = pos_mm.copy()
-    if w_mm > 0:
+    if per_x and w_mm > 0:
         out[:, 0] = np.mod(out[:, 0], w_mm)
-    if d_mm > 0:
+    if per_y and d_mm > 0:
         out[:, 1] = np.mod(out[:, 1], d_mm)
     return out
 
@@ -878,7 +882,8 @@ def render_video_export(
     w_mm = float(2.0 * cyl_r_mm if is_cyl else c.width_mm)
     d_mm = float(2.0 * cyl_r_mm if is_cyl else c.depth_mm)
     h_mm = float(c.height_mm)
-    periodic = getattr(c, "lateral", "fixed") == "periodic"
+    _lat = getattr(c, "lateral", "fixed")
+    periodic: bool | str = _lat if _lat in ("periodic", "periodic_x") else False
 
     indices = _select_frame_indices(run.frames, opts.pacing, opts.max_frames)
     exports_dir.mkdir(parents=True, exist_ok=True)

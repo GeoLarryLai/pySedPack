@@ -1,0 +1,129 @@
+"""Tests for periodic_x channel boundary, max_soften_factor, and zero-spring-back compaction."""
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+import pysedpack as psp
+from pysedpack import _core
+from pysedpack.app.presets import get_preset
+from pysedpack.app.state import AppState
+from pysedpack.timeline import (
+    CompactionTrack,
+    FlowTrack,
+    SettlingTrack,
+    TimelineConfig,
+    VibrationTrack,
+    run_timeline,
+)
+
+
+def test_max_soften_factor_default_and_uncapped() -> None:
+    sim = psp.Simulation(
+        grains=[psp.GrainSpec(name="quartz", d50_um=260.0, youngs_gpa=70.0)],
+        container=psp.Container.box(2.6, 2.6, 5.0, lateral="fixed"),
+        fluid=psp.FluidSpec.water(),
+        n_grains=20,
+    )
+    # Default cap = 1000x -> e0 >= 70 MPa
+    _, u_def = sim._build_engine(True, 0.012)
+    assert u_def.e0_pa == pytest.approx(70e9 / 1000.0, rel=1e-6)
+
+    # Larger user-supplied cap is NOT blocked
+    _, u_big = sim._build_engine(True, 0.012, max_soften_factor=100000.0)
+    assert u_big.e0_pa == pytest.approx(70e9 / 100000.0, rel=1e-6)
+
+    # None = uncapped auto_softened_modulus
+    _, u_none = sim._build_engine(True, 0.012, max_soften_factor=None)
+    assert u_none.e0_pa < 70e9 / 100000.0
+
+    # soften_settling=False -> full real modulus 70 GPa
+    _, u_real = sim._build_engine(False, 0.012)
+    assert u_real.e0_pa == pytest.approx(70e9, rel=1e-6)
+
+
+def test_periodic_x_spheres_wrap_x_and_bounce_y() -> None:
+    eng = _core.Engine(
+        l0_m=2.5e-4,
+        rho0_kg_m3=2650.0,
+        e0_pa=1e8,
+        width=10.0,
+        depth=10.0,
+        height=10.0,
+        lateral="periodic_x",
+        z_locked_2d=False,
+        gravity=(0.0, 0.0, 0.0),
+        precision="f64",
+        backend="cpu",
+    )
+    eng.add_material(1.0, 0.2, 0.3, 0.0, 0.5, 1.0)
+    # Grain 0 moving +X across x=10 boundary -> must wrap into [0, 10)
+    eng.add_sphere((9.6, 5.0, 5.0), (0.25, 0.0, 0.0), 0.5, 0, True)
+    # Grain 1 moving +Y toward y=10 solid bank -> must bounce back (y < 9.6, vy < 0)
+    eng.add_sphere((5.0, 9.3, 5.0), (0.0, 0.25, 0.0), 0.5, 0, True)
+
+    dt = 0.02
+    eng.step_n(350, dt)
+    pos = np.asarray(eng.positions_abs(), dtype=np.float64)
+    vel = np.asarray(eng.velocities(), dtype=np.float64)
+
+    # X wrapped cleanly across periodic seam
+    assert 0.0 <= pos[0, 0] < 3.0, f"Expected X wrap, got x={pos[0, 0]}"
+    # Y wall bounced grain 1 back inside the channel
+    assert pos[1, 1] < 9.6, f"Expected solid Y wall to contain grain, got y={pos[1, 1]}"
+    assert vel[1, 1] < 0.0, f"Expected grain to rebound off Y wall, got vy={vel[1, 1]}"
+
+
+def test_periodic_x_polyhedra_wrap_x_and_bounce_y() -> None:
+    eng = _core.Engine(
+        l0_m=2.5e-4,
+        rho0_kg_m3=2650.0,
+        e0_pa=1e8,
+        width=10.0,
+        depth=10.0,
+        height=10.0,
+        lateral="periodic_x",
+        z_locked_2d=False,
+        gravity=(0.0, 0.0, 0.0),
+        precision="f64",
+        backend="cpu",
+    )
+    eng.add_material(1.0, 0.2, 0.3, 0.0, 0.5, 1.0)
+    # Apply gentle acceleration in +X and +Y to test X wrap and solid Y bank containment
+    eng.set_gravity(0.05, 0.05, 0.0)
+    eng.add_polyhedron_clast(0.4, 0.1, 10, 42, (9.6, 5.0, 5.0), 0)
+    eng.add_polyhedron_clast(0.4, 0.1, 10, 43, (5.0, 9.4, 5.0), 0)
+
+    eng.step_n(300, 0.02)
+    centers, _, _, _, _, _, _ = eng.polyhedra_geometry()
+    c = np.asarray(centers, dtype=np.float64).reshape(-1, 3)
+
+    assert 0.0 <= c[0, 0] < 2.0, f"Expected polyhedron X wrap, got x={c[0, 0]}"
+    assert c[1, 1] < 9.95, f"Expected polyhedron contained by solid Y wall, got y={c[1, 1]}"
+
+
+def test_compaction_transition_zero_spring_back() -> None:
+    cfg = get_preset("mica_still")
+    cfg["setup"]["n_grains"] = 80
+    cfg["timeline"]["settling"]["max_soften_factor"] = 100000.0
+    cfg["timeline"]["target_frames"] = 40
+    st = AppState()
+    st.config = cfg
+    sim, tl = st.build_simulation()
+    run = run_timeline(sim, tl)
+
+    comp_idx = next(i for i, f in enumerate(run.frames) if f["stage"] == "compaction")
+    pre_h = float(run.frames[comp_idx - 1]["bed_height_mm"])
+    for k in range(3):
+        ch = float(run.frames[comp_idx + k]["bed_height_mm"])
+        assert ch - pre_h <= 0.04, f"Compaction frame +{k} lifted by {ch - pre_h:.4f} mm (pre={pre_h:.4f}, cur={ch:.4f})"
+
+
+def test_mica_flowing_preset_channel_and_current() -> None:
+    cfg = get_preset("mica_flowing")
+    assert cfg["setup"]["lateral"] == "periodic_x"
+    assert cfg["fluid"]["lateral_drag"] == "banks"
+    assert cfg["fluid"]["velocity_m_s"] == pytest.approx(0.12)
+    assert cfg["timeline"]["flow"]["velocity_m_s"] == pytest.approx(0.12)
+    assert cfg["timeline"]["target_frames"] == 120
+    assert cfg["timeline"]["compaction"]["ramp_steps"] == 240
