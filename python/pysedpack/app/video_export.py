@@ -422,13 +422,15 @@ def _draw_3d_panel(
     cmap_elev: Any,
     px_height: int,
     visual_idx: int = 0,
+    zoom: float = 1.0,
+    horiz_slice_z_mm: float | None = None,
 ) -> None:
     w, d, h = container_mm
     ax.set_facecolor(tokens["panel_bg"])
     ax.set_xlim(0.0, w)
     ax.set_ylim(0.0, d)
     ax.set_zlim(0.0, h)
-    ax.set_box_aspect((w, d, h))
+    ax.set_box_aspect((w, d, h), zoom=zoom)
     # Visual container shake during Vibration frames (render-time only)
     shake_dx, shake_dz = (0.0, 0.0)
     vib_on = bool(opts.show_vibration_cues and _is_vibration_active(frame, timeline_cfg))
@@ -561,6 +563,17 @@ def _draw_3d_panel(
             sz = frac * h
             ax.plot([shake_dx, w + shake_dx, w + shake_dx, shake_dx, shake_dx], [0, 0, d, d, 0], [sz + shake_dz, sz + shake_dz, sz + shake_dz, sz + shake_dz, sz + shake_dz], color="#1f6b7d", lw=1.3, ls="--", alpha=0.85)
 
+    # Horizontal slice plane outline (dual-slice layout)
+    if horiz_slice_z_mm is not None and opts.show_slice_line:
+        hz = float(horiz_slice_z_mm) + shake_dz
+        if is_cyl:
+            th = np.linspace(0.0, 2.0 * np.pi, 64)
+            ax.plot(0.5 * w + cyl_r_mm * np.cos(th) + shake_dx, 0.5 * d + cyl_r_mm * np.sin(th), np.full_like(th, hz),
+                    color="#b45309", lw=1.1, ls=":", alpha=0.8)
+        else:
+            ax.plot([shake_dx, w + shake_dx, w + shake_dx, shake_dx, shake_dx], [0, 0, d, d, 0], [hz] * 5,
+                    color="#b45309", lw=1.1, ls=":", alpha=0.8)
+
     # Flow arrows — STRICTLY only during active Fluid Flow frames
     if opts.show_flow_arrows and _is_flow_active(frame, timeline_cfg):
         for k in range(3):
@@ -635,16 +648,19 @@ def _draw_2d_slice_panel(
     r_range: tuple[float, float],
     cmap_size: Any,
     cmap_elev: Any,
+    slice_axis: str | None = None,
+    slice_pos_mm: float | None = None,
+    title: str | None = None,
 ) -> None:
     from matplotlib.patches import Circle, Polygon
     from matplotlib.collections import PatchCollection
 
     w, d, h = container_mm
-    ax_name = opts.slice_axis
+    ax_name = slice_axis or opts.slice_axis
     span_u = d if ax_name == "x" else w
     span_v = d if ax_name == "z" else h
     span_s = {"x": w, "y": d, "z": h}[ax_name]
-    slice_pos = opts.slice_frac * span_s
+    slice_pos = float(slice_pos_mm) if slice_pos_mm is not None else opts.slice_frac * span_s
 
     ax.set_facecolor(tokens["epoxy"])
     ax.set_xlim(0.0, span_u)
@@ -738,68 +754,134 @@ def _draw_2d_slice_panel(
 
     phi = float(frame.get("porosity", float("nan")))
     phi_str = f"φ = {phi:.2f}" if np.isfinite(phi) else ""
-    ax.set_title(
-        f"2D Blue-Epoxy Slice ({ax_name.upper()} = {int(round(opts.slice_frac * 100))}%)  {phi_str}",
-        fontsize=8.5,
-        color=tokens["ink"],
-        pad=4,
-    )
+    if title is None:
+        title = f"2D Blue-Epoxy Slice ({ax_name.upper()} = {int(round(opts.slice_frac * 100))}%)  {phi_str}"
+    ax.set_title(title, fontsize=8.5, color=tokens["ink"], pad=4)
 
 
-def _draw_plots_panel(
-    ax: Any,
+def _horizontal_slice_z_mm(frames: list[dict[str, Any]], container_h_mm: float) -> float:
+    """Fixed physical Z (mm) of the horizontal slice: 40% of the final bed height, clamped."""
+    bed = float("nan")
+    for fr in reversed(frames):
+        v = fr.get("bed_height_mm")
+        if v is not None and np.isfinite(float(v)) and float(v) > 0.0:
+            bed = float(v)
+            break
+    if not np.isfinite(bed):
+        bed = 0.3 * container_h_mm
+    z = round(0.40 * bed, 2)
+    return float(min(max(z, 0.25), max(0.25, 0.75 * container_h_mm)))
+
+
+def _slice_titles(frame: dict[str, Any], opts: VideoExportOptions, z_horiz_mm: float) -> tuple[str, str]:
+    ax_name = opts.slice_axis if opts.slice_axis in ("x", "y") else "y"
+    phi = frame.get("porosity")
+    phi_str = f" \u00b7 \u03c6={float(phi):.2f}" if (phi is not None and np.isfinite(float(phi))) else ""
+    vert = f"Vertical Slice ({ax_name.upper()}={int(round(opts.slice_frac * 100))}%){phi_str}"
+    horiz = f"Horizontal Slice (Z={z_horiz_mm:.2f} mm)"
+    return vert, horiz
+
+
+def _nice_porosity_limits(poro: np.ndarray) -> tuple[float, float]:
+    vals = poro[np.isfinite(poro)]
+    if vals.size == 0:
+        return (0.2, 0.7)
+    lo = np.floor((float(vals.min()) - 0.03) * 20.0) / 20.0
+    hi = np.ceil((float(vals.max()) + 0.03) * 20.0) / 20.0
+    lo = max(0.0, lo)
+    if hi - lo < 0.1:
+        hi = lo + 0.1
+    return (lo, hi)
+
+
+def _draw_stacked_plots(
+    fig: Any,
+    spec: Any,
     frames: list[dict[str, Any]],
     frame_idx: int,
     *,
     tokens: dict[str, str],
     timeline_cfg: dict[str, Any] | None,
-) -> None:
-    ax.set_facecolor(tokens["panel_bg"])
+    compact: bool = True,
+) -> list[Any]:
+    """Three separate stacked subplots (Porosity, Stress, Bed height) with real Y axes."""
+    sub = spec.subgridspec(3, 1, hspace=0.16 if compact else 0.22)
+    axes = [fig.add_subplot(sub[i, 0]) for i in range(3)]
+
+    def _series(key: str, default: float) -> np.ndarray:
+        out = []
+        for f in frames:
+            v = f.get(key, default)
+            out.append(float(v) if v is not None else np.nan)
+        return np.asarray(out, dtype=np.float64)
+
     times = np.array([float(f.get("timeline_t_s", f.get("time_s", 0.0))) for f in frames], dtype=np.float64)
-    poro = np.array([float(f["porosity"]) if f.get("porosity") is not None else np.nan for f in frames], dtype=np.float64)
-    stress = np.array([float(f.get("stress_mpa", 0.0)) for f in frames], dtype=np.float64)
-    bed_h = np.array([float(f["bed_height_mm"]) if f.get("bed_height_mm") is not None else np.nan for f in frames], dtype=np.float64)
-
-    t_max = max(float(times[-1]) if times.size else 0.3, 1e-3)
-    # Shaded stage bands from timeline config
-    if timeline_cfg:
-        for key, col in STAGE_COLORS.items():
-            tr = timeline_cfg.get(key) or {}
-            if tr.get("enabled"):
-                ax.axvspan(float(tr.get("t_start", 0.0)), float(tr.get("t_end", 0.0)), color=col, alpha=0.09, lw=0)
-
-    # Normalize Stress & Bed Height onto [0, 1] secondary display alongside Porosity [0, 1]
-    s_max = max(float(np.nanmax(stress)) if stress.size else 1.0, 1.0)
-    b_max = max(float(np.nanmax(bed_h)) if bed_h.size else 1.0, 1.0)
-
-    ax.plot(times, np.clip(poro, 0.0, 1.0), color="#1f6b7d", lw=1.8, label="Porosity φ")
-    ax.plot(times, stress / s_max, color="#65568a", lw=1.5, ls="--", label=f"Stress (/{s_max:.0f} MPa)")
-    ax.plot(times, bed_h / b_max, color="#b45309", lw=1.5, ls=":", label=f"Bed h (/{b_max:.1f} mm)")
-
+    poro = _series("porosity", np.nan)
+    stress = _series("stress_mpa", 0.0)
+    bed = _series("bed_height_mm", np.nan)
+    t_max = max(float(np.nanmax(times)) if times.size else 0.3, 1e-3)
     cur_t = float(times[frame_idx]) if times.size else 0.0
-    ax.axvline(cur_t, color=tokens["ink"], lw=1.3, alpha=0.85)
 
-    ax.set_xlim(0.0, t_max)
-    ax.set_ylim(0.0, 1.05)
-    ax.grid(True, color=tokens["grid"], lw=0.6)
-    ax.tick_params(colors=tokens["mute"], labelsize=7.5)
-    for sp in ax.spines.values():
-        sp.set_color(tokens["grid"])
-    ax.set_xlabel("Timeline t (s)", fontsize=8, color=tokens["mute"])
-    ax.set_ylabel("Normalized / φ", fontsize=8, color=tokens["mute"])
-    ax.legend(loc="upper right", fontsize=7, frameon=True, facecolor=tokens["panel_bg"], edgecolor=tokens["grid"], labelcolor=tokens["ink"])
+    p_lo, p_hi = _nice_porosity_limits(poro)
+    s_max = float(np.nanmax(stress)) if stress.size and np.any(np.isfinite(stress)) else 0.0
+    b_max = float(np.nanmax(bed)) if bed.size and np.any(np.isfinite(bed)) else 0.0
+    s_top = max(s_max * 1.08, 1.0)
+    b_top = max(b_max * 1.10, 0.5)
 
     mf = frames[frame_idx]
-    phi_v = mf.get("porosity")
-    bed_v = mf.get("bed_height_mm")
-    phi_s = f"{float(phi_v):.2f}" if (phi_v is not None and np.isfinite(float(phi_v))) else "—"
-    bed_s = f"{float(bed_v):.2f} mm" if (bed_v is not None and np.isfinite(float(bed_v))) else "—"
-    ax.set_title(
-        f"Monitoring  φ={phi_s} · σ={float(mf.get('stress_mpa', 0.0)):.1f} MPa · h={bed_s}",
-        fontsize=8.2,
-        color=tokens["ink"],
-        pad=4,
-    )
+
+    def _cur(key: str) -> float:
+        v = mf.get(key)
+        return float(v) if v is not None else float("nan")
+
+    phi_c, sig_c, bed_c = _cur("porosity"), _cur("stress_mpa"), _cur("bed_height_mm")
+    specs = [
+        (poro, "#1f6b7d", "Porosity \u03c6", (p_lo, p_hi), f"\u03c6 = {phi_c:.2f}" if np.isfinite(phi_c) else "\u03c6 = \u2014"),
+        (stress, "#65568a", "Stress \u03c3 (MPa)", (0.0, s_top), f"\u03c3 = {sig_c:.1f} MPa" if np.isfinite(sig_c) else "\u03c3 = \u2014"),
+        (bed, "#9a6b2f", "Bed h (mm)", (0.0, b_top), f"h = {bed_c:.2f} mm" if np.isfinite(bed_c) else "h = \u2014"),
+    ]
+    fs_lab = 7.6 if compact else 9.0
+    fs_tick = 7.0 if compact else 8.0
+    fs_val = 7.6 if compact else 9.0
+
+    for i, (ax, (ys, col, ylab, ylim, readout)) in enumerate(zip(axes, specs)):
+        ax.set_facecolor(tokens["panel_bg"])
+        if timeline_cfg:
+            for key, scol in STAGE_COLORS.items():
+                tr = timeline_cfg.get(key) or {}
+                if tr.get("enabled"):
+                    ax.axvspan(float(tr.get("t_start", 0.0)), float(tr.get("t_end", 0.0)), color=scol, alpha=0.09, lw=0)
+        ax.plot(times, ys, color=col, lw=1.7)
+        ax.axvline(cur_t, color=tokens["ink"], lw=1.1, alpha=0.85)
+        ax.set_xlim(0.0, t_max)
+        ax.set_ylim(*ylim)
+        ax.grid(True, color=tokens["grid"], lw=0.6)
+        ax.tick_params(colors=tokens["mute"], labelsize=fs_tick, length=3, pad=2)
+        from matplotlib.ticker import MaxNLocator
+        ax.yaxis.set_major_locator(MaxNLocator(nbins=3 if compact else 5, steps=[1, 2, 2.5, 5, 10]))
+        for sp in ax.spines.values():
+            sp.set_color(tokens["grid"])
+        ax.set_ylabel(ylab, fontsize=fs_lab, color=col, labelpad=2)
+        # Current-value readout, top-right inside the subplot
+        # Place the readout in the top corner where the curve is lowest at this frame
+        on_left = i > 0  # porosity starts high on the left; stress and bed start low there
+        ax.text(
+            0.015 if on_left else 0.985,
+            0.93,
+            readout,
+            transform=ax.transAxes,
+            ha="left" if on_left else "right",
+            va="top",
+            fontsize=fs_val,
+            fontweight="bold",
+            color=col,
+            bbox={"boxstyle": "round,pad=0.18", "facecolor": tokens["panel_bg"], "edgecolor": "none", "alpha": 0.85},
+        )
+        if i < 2:
+            ax.tick_params(labelbottom=False)
+        else:
+            ax.set_xlabel("Timeline t (s)", fontsize=fs_lab, color=tokens["mute"], labelpad=2)
+    return axes
 
 
 def _encode_single_video(
@@ -838,6 +920,7 @@ def _encode_single_video(
     r_range = (float(np.min(all_r)), float(np.max(all_r))) if all_r.size else (0.05, 0.25)
     cmap_size = plt.get_cmap("viridis")
     cmap_elev = plt.get_cmap("cividis")
+    z_horiz_mm = _horizontal_slice_z_mm(frames, float(container_mm[2]))
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
@@ -878,13 +961,17 @@ def _encode_single_video(
             fr = frames[fi]
 
             if mode == "3d_2d_plots":
-                gs = fig.add_gridspec(2, 2, width_ratios=[1.28, 1.0], height_ratios=[1.05, 0.95], left=0.02, right=0.97, top=0.94, bottom=0.08, wspace=0.14, hspace=0.28)
+                gs = fig.add_gridspec(2, 2, width_ratios=[0.92, 1.0], height_ratios=[1.12, 1.0], left=0.0, right=0.975, top=0.945, bottom=0.075, wspace=0.06, hspace=0.24)
                 ax3d = fig.add_subplot(gs[:, 0], projection="3d")
-                ax2d = fig.add_subplot(gs[0, 1])
-                axpl = fig.add_subplot(gs[1, 1])
-                _draw_3d_panel(ax3d, fr, container_mm=container_mm, is_cyl=is_cyl, cyl_r_mm=cyl_r_mm, periodic=periodic, opts=opts, azim=azim, elev=base_elev, tokens=tokens, timeline_cfg=timeline_cfg, r_range=r_range, cmap_size=cmap_size, cmap_elev=cmap_elev, px_height=height, visual_idx=k)
-                _draw_2d_slice_panel(ax2d, fr, container_mm=container_mm, periodic=periodic, opts=opts, tokens=tokens, r_range=r_range, cmap_size=cmap_size, cmap_elev=cmap_elev)
-                _draw_plots_panel(axpl, frames, fi, tokens=tokens, timeline_cfg=timeline_cfg)
+                gs_sl = gs[0, 1].subgridspec(1, 2, width_ratios=[1.0, 1.0], wspace=0.08)
+                axv = fig.add_subplot(gs_sl[0, 0])
+                axh = fig.add_subplot(gs_sl[0, 1])
+                _draw_3d_panel(ax3d, fr, container_mm=container_mm, is_cyl=is_cyl, cyl_r_mm=cyl_r_mm, periodic=periodic, opts=opts, azim=azim, elev=base_elev, tokens=tokens, timeline_cfg=timeline_cfg, r_range=r_range, cmap_size=cmap_size, cmap_elev=cmap_elev, px_height=height, visual_idx=k, zoom=1.05, horiz_slice_z_mm=z_horiz_mm)
+                t_vert, t_horiz = _slice_titles(fr, opts, z_horiz_mm)
+                v_axis = opts.slice_axis if opts.slice_axis in ("x", "y") else "y"
+                _draw_2d_slice_panel(axv, fr, container_mm=container_mm, periodic=periodic, opts=opts, tokens=tokens, r_range=r_range, cmap_size=cmap_size, cmap_elev=cmap_elev, slice_axis=v_axis, title=t_vert)
+                _draw_2d_slice_panel(axh, fr, container_mm=container_mm, periodic=periodic, opts=opts, tokens=tokens, r_range=r_range, cmap_size=cmap_size, cmap_elev=cmap_elev, slice_axis="z", slice_pos_mm=z_horiz_mm, title=t_horiz)
+                _draw_stacked_plots(fig, gs[1, 1], frames, fi, tokens=tokens, timeline_cfg=timeline_cfg, compact=True)
             elif mode == "3d_2d":
                 gs = fig.add_gridspec(1, 2, width_ratios=[1.2, 1.0], left=0.02, right=0.97, top=0.93, bottom=0.06, wspace=0.12)
                 ax3d = fig.add_subplot(gs[0, 0], projection="3d")
@@ -892,11 +979,10 @@ def _encode_single_video(
                 _draw_3d_panel(ax3d, fr, container_mm=container_mm, is_cyl=is_cyl, cyl_r_mm=cyl_r_mm, periodic=periodic, opts=opts, azim=azim, elev=base_elev, tokens=tokens, timeline_cfg=timeline_cfg, r_range=r_range, cmap_size=cmap_size, cmap_elev=cmap_elev, px_height=height, visual_idx=k)
                 _draw_2d_slice_panel(ax2d, fr, container_mm=container_mm, periodic=periodic, opts=opts, tokens=tokens, r_range=r_range, cmap_size=cmap_size, cmap_elev=cmap_elev)
             elif mode == "3d_plots":
-                gs = fig.add_gridspec(1, 2, width_ratios=[1.15, 1.0], left=0.02, right=0.97, top=0.92, bottom=0.12, wspace=0.16)
+                gs = fig.add_gridspec(1, 2, width_ratios=[1.05, 1.0], left=0.0, right=0.975, top=0.95, bottom=0.08, wspace=0.12)
                 ax3d = fig.add_subplot(gs[0, 0], projection="3d")
-                axpl = fig.add_subplot(gs[0, 1])
-                _draw_3d_panel(ax3d, fr, container_mm=container_mm, is_cyl=is_cyl, cyl_r_mm=cyl_r_mm, periodic=periodic, opts=opts, azim=azim, elev=base_elev, tokens=tokens, timeline_cfg=timeline_cfg, r_range=r_range, cmap_size=cmap_size, cmap_elev=cmap_elev, px_height=height, visual_idx=k)
-                _draw_plots_panel(axpl, frames, fi, tokens=tokens, timeline_cfg=timeline_cfg)
+                _draw_3d_panel(ax3d, fr, container_mm=container_mm, is_cyl=is_cyl, cyl_r_mm=cyl_r_mm, periodic=periodic, opts=opts, azim=azim, elev=base_elev, tokens=tokens, timeline_cfg=timeline_cfg, r_range=r_range, cmap_size=cmap_size, cmap_elev=cmap_elev, px_height=height, visual_idx=k, zoom=1.25)
+                _draw_stacked_plots(fig, gs[0, 1], frames, fi, tokens=tokens, timeline_cfg=timeline_cfg, compact=False)
             elif mode == "3d":
                 ax3d = fig.add_axes([0.01, 0.02, 0.98, 0.96], projection="3d")
                 _draw_3d_panel(ax3d, fr, container_mm=container_mm, is_cyl=is_cyl, cyl_r_mm=cyl_r_mm, periodic=periodic, opts=opts, azim=azim, elev=base_elev, tokens=tokens, timeline_cfg=timeline_cfg, r_range=r_range, cmap_size=cmap_size, cmap_elev=cmap_elev, px_height=height, visual_idx=k)
@@ -904,8 +990,8 @@ def _encode_single_video(
                 ax2d = fig.add_axes([0.06, 0.06, 0.88, 0.86])
                 _draw_2d_slice_panel(ax2d, fr, container_mm=container_mm, periodic=periodic, opts=opts, tokens=tokens, r_range=r_range, cmap_size=cmap_size, cmap_elev=cmap_elev)
             elif mode == "plots":
-                axpl = fig.add_axes([0.10, 0.14, 0.86, 0.76])
-                _draw_plots_panel(axpl, frames, fi, tokens=tokens, timeline_cfg=timeline_cfg)
+                gs = fig.add_gridspec(1, 1, left=0.09, right=0.97, top=0.96, bottom=0.08)
+                _draw_stacked_plots(fig, gs[0, 0], frames, fi, tokens=tokens, timeline_cfg=timeline_cfg, compact=False)
 
             fig.canvas.draw()
             rgba = np.asarray(fig.canvas.buffer_rgba())
