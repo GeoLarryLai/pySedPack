@@ -1,0 +1,833 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Larry Syu-Heng Lai
+"""Self-contained H.264 MP4 & Separate-Parts ZIP Video Export Studio for pySedPack."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+import shutil
+import subprocess
+from typing import Any, Callable
+import zipfile
+
+import numpy as np
+
+from ..timeline import TimelineCancelled
+
+RESOLUTION_MAP: dict[str, tuple[int, int]] = {
+    "360p": (640, 360),
+    "720p": (1280, 720),
+    "1080p": (1920, 1080),
+}
+
+CAMERA_PRESETS: dict[str, tuple[float, float]] = {
+    "iso": (-62.0, 24.0),
+    "front": (-90.0, 4.0),
+    "side": (0.0, 4.0),
+    "top": (-90.0, 86.0),
+}
+
+VALID_LAYOUTS = ("3d_2d_plots", "3d_2d", "3d_plots")
+VALID_PARTS = ("3d", "2d", "plots")
+VALID_THEMES = ("light", "dark")
+VALID_COLOR_BY = ("species", "grain_size", "elevation")
+VALID_PACING = ("realtime", "equal")
+
+MAT_HEX = ["#d9a74a", "#5f85a8", "#c97b5d", "#789c7e", "#9a89b4"]
+
+STAGE_COLORS = {
+    "settling": "#1f6b7d",
+    "flow": "#3b6790",
+    "vibration": "#9a6b2f",
+    "compaction": "#65568a",
+}
+
+
+@dataclass(frozen=True)
+class VideoExportOptions:
+    resolution: str = "720p"
+    fps: int = 15
+    pacing: str = "realtime"
+    output_mode: str = "combined"
+    layout: str = "3d_2d_plots"
+    parts: tuple[str, ...] = ("3d", "2d", "plots")
+    camera_preset: str = "current"
+    azim: float = -62.0
+    elev: float = 24.0
+    turntable_deg: float = 0.0
+    theme: str = "light"
+    color_by: str = "species"
+    show_flow_arrows: bool = True
+    show_bounding_box: bool = True
+    show_scale_bar: bool = True
+    show_time_badge: bool = True
+    show_slice_line: bool = True
+    slice_axis: str = "y"
+    slice_frac: float = 0.5
+    max_frames: int = 120
+
+    def dimensions(self) -> tuple[int, int]:
+        return RESOLUTION_MAP[self.resolution]
+
+    def resolve_camera(self) -> tuple[float, float]:
+        if self.camera_preset in CAMERA_PRESETS:
+            return CAMERA_PRESETS[self.camera_preset]
+        return (float(self.azim), float(self.elev))
+
+    def validate(self) -> None:
+        if self.resolution not in RESOLUTION_MAP:
+            raise ValueError(f"Unsupported resolution: {self.resolution!r}. Choose from {list(RESOLUTION_MAP)}")
+        if not (10 <= int(self.fps) <= 60):
+            raise ValueError(f"fps must be between 10 and 60, got {self.fps}")
+        if self.pacing not in VALID_PACING:
+            raise ValueError(f"Unsupported pacing: {self.pacing!r}")
+        if self.output_mode not in ("combined", "separate"):
+            raise ValueError(f"Unsupported output_mode: {self.output_mode!r}")
+        if self.layout not in VALID_LAYOUTS:
+            raise ValueError(f"Unsupported layout: {self.layout!r}")
+        if self.output_mode == "separate":
+            if not self.parts:
+                raise ValueError("Select at least one part for Separate MP4s export")
+            for p in self.parts:
+                if p not in VALID_PARTS:
+                    raise ValueError(f"Unknown export part: {p!r}")
+        if self.camera_preset not in ("current", "custom", *CAMERA_PRESETS.keys()):
+            raise ValueError(f"Unknown camera_preset: {self.camera_preset!r}")
+        if self.theme not in VALID_THEMES:
+            raise ValueError(f"Unknown theme: {self.theme!r}")
+        if self.color_by not in VALID_COLOR_BY:
+            raise ValueError(f"Unknown color_by: {self.color_by!r}")
+        if self.slice_axis not in ("x", "y", "z"):
+            raise ValueError(f"Invalid slice_axis: {self.slice_axis!r}")
+        if not (0.05 <= float(self.slice_frac) <= 0.95):
+            raise ValueError(f"slice_frac must be in [0.05, 0.95], got {self.slice_frac}")
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "VideoExportOptions":
+        d = dict(data or {})
+        # Backward compatibility with legacy /api/export/mp4 payloads
+        res = d.get("resolution")
+        if res is None:
+            w = int(d.get("width", 1280))
+            if w <= 720:
+                res = "360p"
+            elif w >= 1800:
+                res = "1080p"
+            else:
+                res = "720p"
+
+        layout = d.get("layout")
+        if layout is None:
+            legacy_view = str(d.get("view", "3d_2d_plots"))
+            if legacy_view == "3d_and_2d":
+                layout = "3d_2d"
+            elif legacy_view == "2d":
+                d.setdefault("output_mode", "separate")
+                d.setdefault("parts", ["2d"])
+                layout = "3d_2d_plots"
+            elif legacy_view in VALID_LAYOUTS:
+                layout = legacy_view
+            else:
+                layout = "3d_2d_plots"
+
+        raw_parts = d.get("parts", ("3d", "2d", "plots"))
+        if isinstance(raw_parts, str):
+            parts = tuple(p.strip() for p in raw_parts.split(",") if p.strip())
+        else:
+            parts = tuple(str(p) for p in raw_parts)
+
+        opts = cls(
+            resolution=str(res),
+            fps=int(d.get("fps", 15)),
+            pacing=str(d.get("pacing", "realtime")),
+            output_mode=str(d.get("output_mode", "combined")),
+            layout=str(layout),
+            parts=parts,
+            camera_preset=str(d.get("camera_preset", "current")),
+            azim=float(d.get("azim", -62.0)),
+            elev=float(d.get("elev", 24.0)),
+            turntable_deg=float(d.get("turntable_deg", 0.0)),
+            theme=str(d.get("theme", "light")),
+            color_by=str(d.get("color_by", "species")),
+            show_flow_arrows=bool(d.get("show_flow_arrows", True)),
+            show_bounding_box=bool(d.get("show_bounding_box", True)),
+            show_scale_bar=bool(d.get("show_scale_bar", True)),
+            show_time_badge=bool(d.get("show_time_badge", True)),
+            show_slice_line=bool(d.get("show_slice_line", True)),
+            slice_axis=str(d.get("slice_axis", "y")),
+            slice_frac=float(d.get("slice_frac", 0.5)),
+            max_frames=int(d.get("max_frames", 120)),
+        )
+        opts.validate()
+        return opts
+
+
+def _select_frame_indices(frames: list[dict[str, Any]], pacing: str, max_frames: int) -> list[int]:
+    n = len(frames)
+    if n <= 1:
+        return [0] if n == 1 else []
+    target = max(2, min(n, max_frames))
+
+    if pacing == "equal":
+        # Group contiguous frames by primary stage label and allocate equal frame counts per group.
+        groups: list[list[int]] = []
+        last_stage: str | None = None
+        for i, fr in enumerate(frames):
+            st = str(fr.get("stage", "settling"))
+            if st != last_stage or not groups:
+                groups.append([i])
+                last_stage = st
+            else:
+                groups[-1].append(i)
+        per_group = max(2, target // max(1, len(groups)))
+        indices: list[int] = []
+        for g in groups:
+            if len(g) <= per_group:
+                # Upsample short stages slightly so they are never blink-and-miss
+                pick = np.linspace(0, len(g) - 1, per_group)
+                indices.extend(g[int(round(x))] for x in pick)
+            else:
+                pick = np.linspace(0, len(g) - 1, per_group)
+                indices.extend(g[int(round(x))] for x in pick)
+        return indices
+
+    # Real-time: evenly sample across timeline_t_s
+    if n <= target:
+        return list(range(n))
+    return [int(round(x)) for x in np.linspace(0, n - 1, target)]
+
+
+def _is_flow_active(frame: dict[str, Any], timeline_cfg: dict[str, Any] | None) -> bool:
+    tracks = frame.get("active_tracks") or []
+    if "flow" in tracks:
+        return True
+    if not timeline_cfg:
+        return False
+    fl = timeline_cfg.get("flow") or {}
+    if not fl.get("enabled"):
+        return False
+    t = float(frame.get("timeline_t_s", frame.get("time_s", 0.0)))
+    return float(fl.get("t_start", 0.0)) - 1e-9 <= t <= float(fl.get("t_end", 0.0)) + 1e-9
+
+
+def _stage_label(frame: dict[str, Any], timeline_cfg: dict[str, Any] | None) -> tuple[str, str]:
+    st = str(frame.get("stage", "settling"))
+    flow_on = _is_flow_active(frame, timeline_cfg)
+    if st == "settling" and flow_on:
+        return "Settling + Flow", STAGE_COLORS["flow"]
+    label = st.replace("_", " ").title()
+    return label, STAGE_COLORS.get(st, "#1f6b7d")
+
+
+def _theme_tokens(theme: str) -> dict[str, str]:
+    if theme == "dark":
+        return {
+            "fig_bg": "#15181e",
+            "panel_bg": "#1c2028",
+            "ink": "#eef1f5",
+            "mute": "#9aa3b2",
+            "grid": "#2d3340",
+            "box": "#6b7688",
+            "epoxy": "#194d78",
+            "edge": "#111317",
+            "badge_bg": "#101318",
+        }
+    return {
+        "fig_bg": "#ffffff",
+        "panel_bg": "#fafaf8",
+        "ink": "#1d1d1f",
+        "mute": "#60646c",
+        "grid": "#e5e6e2",
+        "box": "#7d8590",
+        "epoxy": "#2b7bba",
+        "edge": "#26282b",
+        "badge_bg": "#1d1d1f",
+    }
+
+
+def _grain_colors(
+    pos_mm: np.ndarray,
+    rad_mm: np.ndarray,
+    mat_ids: np.ndarray,
+    color_by: str,
+    r_range: tuple[float, float],
+    z_max_mm: float,
+    cmap_size: Any,
+    cmap_elev: Any,
+) -> list[Any]:
+    n = pos_mm.shape[0]
+    if n == 0:
+        return []
+    if color_by == "grain_size":
+        r_lo, r_hi = r_range
+        span = max(r_hi - r_lo, 1e-6)
+        u = np.clip((rad_mm - r_lo) / span, 0.0, 1.0)
+        return [cmap_size(float(v)) for v in u]
+    if color_by == "elevation":
+        z_hi = max(z_max_mm, 1e-3)
+        u = np.clip(pos_mm[:, 2] / z_hi, 0.0, 1.0)
+        return [cmap_elev(float(v)) for v in u]
+    return [MAT_HEX[int(m) % len(MAT_HEX)] for m in mat_ids]
+
+
+def _wrap_periodic(pos_mm: np.ndarray, w_mm: float, d_mm: float, periodic: bool) -> np.ndarray:
+    if not periodic or pos_mm.shape[0] == 0:
+        return pos_mm
+    out = pos_mm.copy()
+    if w_mm > 0:
+        out[:, 0] = np.mod(out[:, 0], w_mm)
+    if d_mm > 0:
+        out[:, 1] = np.mod(out[:, 1], d_mm)
+    return out
+
+
+def _draw_box_wireframe(ax: Any, w: float, d: float, h: float, color: str, is_cyl: bool, rad: float) -> None:
+    if is_cyl:
+        theta = np.linspace(0.0, 2.0 * np.pi, 48)
+        cx, cy = 0.5 * w, 0.5 * d
+        xs = cx + rad * np.cos(theta)
+        ys = cy + rad * np.sin(theta)
+        ax.plot(xs, ys, np.zeros_like(xs), color=color, lw=0.9, alpha=0.75)
+        ax.plot(xs, ys, np.full_like(xs, h), color=color, lw=0.9, alpha=0.55)
+        for ang in (0.0, 0.5 * np.pi, np.pi, 1.5 * np.pi):
+            px, py = cx + rad * np.cos(ang), cy + rad * np.sin(ang)
+            ax.plot([px, px], [py, py], [0.0, h], color=color, lw=0.8, alpha=0.45)
+        return
+
+    corners = [
+        (0, 0, 0), (w, 0, 0), (w, d, 0), (0, d, 0),
+        (0, 0, h), (w, 0, h), (w, d, h), (0, d, h),
+    ]
+    edges = [
+        (0, 1), (1, 2), (2, 3), (3, 0),
+        (4, 5), (5, 6), (6, 7), (7, 4),
+        (0, 4), (1, 5), (2, 6), (3, 7),
+    ]
+    for a, b in edges:
+        xa, ya, za = corners[a]
+        xb, yb, zb = corners[b]
+        ax.plot([xa, xb], [ya, yb], [za, zb], color=color, lw=0.9, alpha=0.65)
+
+
+def _draw_3d_panel(
+    ax: Any,
+    frame: dict[str, Any],
+    *,
+    container_mm: tuple[float, float, float],
+    is_cyl: bool,
+    cyl_r_mm: float,
+    periodic: bool,
+    opts: VideoExportOptions,
+    azim: float,
+    elev: float,
+    tokens: dict[str, str],
+    timeline_cfg: dict[str, Any] | None,
+    r_range: tuple[float, float],
+    cmap_size: Any,
+    cmap_elev: Any,
+    px_height: int,
+) -> None:
+    w, d, h = container_mm
+    ax.set_facecolor(tokens["panel_bg"])
+    ax.set_xlim(0.0, w)
+    ax.set_ylim(0.0, d)
+    ax.set_zlim(0.0, h)
+    ax.set_box_aspect((w, d, h))
+    ax.view_init(elev=elev, azim=azim)
+    ax.set_axis_off()
+
+    if opts.show_bounding_box:
+        _draw_box_wireframe(ax, w, d, h, tokens["box"], is_cyl, cyl_r_mm)
+
+    pos_m = np.asarray(frame["positions_m"], dtype=np.float64)
+    rad_m = np.asarray(frame["radii_m"], dtype=np.float64)
+    mat_ids = np.asarray(frame["mat_ids"], dtype=np.int32)
+    pos_mm = _wrap_periodic(pos_m * 1e3, w, d, periodic)
+    rad_mm = rad_m * 1e3
+
+    if pos_mm.shape[0] > 0:
+        colors = _grain_colors(pos_mm, rad_mm, mat_ids, opts.color_by, r_range, h, cmap_size, cmap_elev)
+        # Scale marker area nicely to viewport height & grain radius
+        px_per_mm = (px_height * 0.58) / max(h, w, d, 1.0)
+        sizes = np.clip((rad_mm * px_per_mm * 1.15) ** 2, 10.0, 900.0)
+        ax.scatter(
+            pos_mm[:, 0],
+            pos_mm[:, 1],
+            pos_mm[:, 2],
+            s=sizes,
+            c=colors,
+            edgecolors=tokens["edge"],
+            linewidths=0.35,
+            depthshade=True,
+            alpha=0.96,
+        )
+
+    # Platen plane during compaction
+    platen_z_m = frame.get("platen_z_m")
+    if platen_z_m is not None and np.isfinite(platen_z_m):
+        pz = float(platen_z_m) * 1e3
+        xx, yy = np.meshgrid([0.0, w], [0.0, d])
+        zz = np.full_like(xx, pz)
+        ax.plot_surface(xx, yy, zz, color="#65568a", alpha=0.28, shade=False)
+
+    # Optional 2D slice indicator rectangle
+    if opts.show_slice_line:
+        ax_name = opts.slice_axis
+        frac = opts.slice_frac
+        if ax_name == "y":
+            sy = frac * d
+            ax.plot([0, w, w, 0, 0], [sy, sy, sy, sy, sy], [0, 0, h, h, 0], color="#1f6b7d", lw=1.3, ls="--", alpha=0.85)
+        elif ax_name == "x":
+            sx = frac * w
+            ax.plot([sx, sx, sx, sx, sx], [0, d, d, 0, 0], [0, 0, h, h, 0], color="#1f6b7d", lw=1.3, ls="--", alpha=0.85)
+        else:
+            sz = frac * h
+            ax.plot([0, w, w, 0, 0], [0, 0, d, d, 0], [sz, sz, sz, sz, sz], color="#1f6b7d", lw=1.3, ls="--", alpha=0.85)
+
+    # Flow arrows — STRICTLY only during active Fluid Flow frames
+    if opts.show_flow_arrows and _is_flow_active(frame, timeline_cfg):
+        for k in range(3):
+            z_pos = (0.28 + 0.24 * k) * h
+            ax.quiver(
+                0.12 * w,
+                0.08 * d,
+                z_pos,
+                0.72 * w,
+                0.0,
+                0.0,
+                color="#3898ec",
+                arrow_length_ratio=0.22,
+                linewidth=1.8,
+            )
+
+    if opts.show_scale_bar:
+        bar_mm = 1.0 if w >= 2.0 else 0.5
+        ax.plot([0.05 * w, 0.05 * w + bar_mm], [-0.06 * d, -0.06 * d], [0.0, 0.0], color=tokens["ink"], lw=2.2)
+        ax.text(
+            0.05 * w + 0.5 * bar_mm,
+            -0.12 * d,
+            0.0,
+            f"{bar_mm:g} mm",
+            color=tokens["ink"],
+            fontsize=8,
+            ha="center",
+            va="top",
+        )
+
+    if opts.show_time_badge:
+        stage_txt, stage_col = _stage_label(frame, timeline_cfg)
+        t_val = float(frame.get("timeline_t_s", frame.get("time_s", 0.0)))
+        ax.text2D(
+            0.025,
+            0.955,
+            f"● {stage_txt}",
+            transform=ax.transAxes,
+            fontsize=8.5,
+            fontweight="bold",
+            color="#ffffff",
+            va="top",
+            ha="left",
+            bbox={"boxstyle": "round,pad=0.3", "facecolor": stage_col, "edgecolor": "none", "alpha": 0.94},
+        )
+        ax.text2D(
+            0.025,
+            0.885,
+            f"t = {t_val:.3f} s",
+            transform=ax.transAxes,
+            fontsize=8,
+            color="#ffffff",
+            va="top",
+            ha="left",
+            bbox={"boxstyle": "round,pad=0.25", "facecolor": tokens["badge_bg"], "edgecolor": "none", "alpha": 0.82},
+        )
+
+
+def _draw_2d_slice_panel(
+    ax: Any,
+    frame: dict[str, Any],
+    *,
+    container_mm: tuple[float, float, float],
+    periodic: bool,
+    opts: VideoExportOptions,
+    tokens: dict[str, str],
+    r_range: tuple[float, float],
+    cmap_size: Any,
+    cmap_elev: Any,
+) -> None:
+    from matplotlib.patches import Circle
+    from matplotlib.collections import PatchCollection
+
+    w, d, h = container_mm
+    ax_name = opts.slice_axis
+    span_u = d if ax_name == "x" else w
+    span_v = d if ax_name == "z" else h
+    span_s = {"x": w, "y": d, "z": h}[ax_name]
+    slice_pos = opts.slice_frac * span_s
+
+    ax.set_facecolor(tokens["epoxy"])
+    ax.set_xlim(0.0, span_u)
+    ax.set_ylim(0.0, span_v)
+    ax.set_aspect("equal", adjustable="box")
+    ax.set_xticks([])
+    ax.set_yticks([])
+    for sp in ax.spines.values():
+        sp.set_visible(opts.show_bounding_box)
+        sp.set_color(tokens["box"])
+        sp.set_linewidth(1.0)
+
+    pos_m = np.asarray(frame["positions_m"], dtype=np.float64)
+    rad_m = np.asarray(frame["radii_m"], dtype=np.float64)
+    mat_ids = np.asarray(frame["mat_ids"], dtype=np.int32)
+    pos_mm = _wrap_periodic(pos_m * 1e3, w, d, periodic)
+    rad_mm = rad_m * 1e3
+
+    patches = []
+    facecolors = []
+    if pos_mm.shape[0] > 0:
+        all_cols = _grain_colors(pos_mm, rad_mm, mat_ids, opts.color_by, r_range, h, cmap_size, cmap_elev)
+        for i in range(pos_mm.shape[0]):
+            x, y, z = pos_mm[i]
+            r = rad_mm[i]
+            coord = x if ax_name == "x" else (y if ax_name == "y" else z)
+            dist = abs(coord - slice_pos)
+            eff = max(0.0, dist - 0.10)
+            if eff >= r:
+                continue
+            r_cut = float(np.sqrt(max(0.0, r * r - eff * eff)))
+            u = y if ax_name == "x" else x
+            v = y if ax_name == "z" else z
+            patches.append(Circle((u, v), r_cut))
+            facecolors.append(all_cols[i])
+
+    if patches:
+        pc = PatchCollection(patches, facecolors=facecolors, edgecolors=tokens["edge"], linewidths=0.65)
+        ax.add_collection(pc)
+
+    if opts.show_scale_bar:
+        bar_mm = 1.0 if span_u >= 2.0 else 0.5
+        bx0 = 0.06 * span_u
+        by0 = 0.06 * span_v
+        ax.plot([bx0, bx0 + bar_mm], [by0, by0], color="#ffffff", lw=2.2)
+        ax.text(bx0 + 0.5 * bar_mm, by0 + 0.03 * span_v, f"{bar_mm:g} mm", color="#ffffff", fontsize=7.5, ha="center", va="bottom", fontweight="bold")
+
+    phi = float(frame.get("porosity", float("nan")))
+    phi_str = f"φ = {phi:.2f}" if np.isfinite(phi) else ""
+    ax.set_title(
+        f"2D Blue-Epoxy Slice ({ax_name.upper()} = {int(round(opts.slice_frac * 100))}%)  {phi_str}",
+        fontsize=8.5,
+        color=tokens["ink"],
+        pad=4,
+    )
+
+
+def _draw_plots_panel(
+    ax: Any,
+    frames: list[dict[str, Any]],
+    frame_idx: int,
+    *,
+    tokens: dict[str, str],
+    timeline_cfg: dict[str, Any] | None,
+) -> None:
+    ax.set_facecolor(tokens["panel_bg"])
+    times = np.array([float(f.get("timeline_t_s", f.get("time_s", 0.0))) for f in frames], dtype=np.float64)
+    poro = np.array([float(f.get("porosity", np.nan)) for f in frames], dtype=np.float64)
+    stress = np.array([float(f.get("stress_mpa", 0.0)) for f in frames], dtype=np.float64)
+    bed_h = np.array([float(f.get("bed_height_mm", 0.0)) for f in frames], dtype=np.float64)
+
+    t_max = max(float(times[-1]) if times.size else 0.3, 1e-3)
+    # Shaded stage bands from timeline config
+    if timeline_cfg:
+        for key, col in STAGE_COLORS.items():
+            tr = timeline_cfg.get(key) or {}
+            if tr.get("enabled"):
+                ax.axvspan(float(tr.get("t_start", 0.0)), float(tr.get("t_end", 0.0)), color=col, alpha=0.09, lw=0)
+
+    # Normalize Stress & Bed Height onto [0, 1] secondary display alongside Porosity [0, 1]
+    s_max = max(float(np.nanmax(stress)) if stress.size else 1.0, 1.0)
+    b_max = max(float(np.nanmax(bed_h)) if bed_h.size else 1.0, 1.0)
+
+    ax.plot(times, np.clip(poro, 0.0, 1.0), color="#1f6b7d", lw=1.8, label="Porosity φ")
+    ax.plot(times, stress / s_max, color="#65568a", lw=1.5, ls="--", label=f"Stress (/{s_max:.0f} MPa)")
+    ax.plot(times, bed_h / b_max, color="#b45309", lw=1.5, ls=":", label=f"Bed h (/{b_max:.1f} mm)")
+
+    cur_t = float(times[frame_idx]) if times.size else 0.0
+    ax.axvline(cur_t, color=tokens["ink"], lw=1.3, alpha=0.85)
+
+    ax.set_xlim(0.0, t_max)
+    ax.set_ylim(0.0, 1.05)
+    ax.grid(True, color=tokens["grid"], lw=0.6)
+    ax.tick_params(colors=tokens["mute"], labelsize=7.5)
+    for sp in ax.spines.values():
+        sp.set_color(tokens["grid"])
+    ax.set_xlabel("Timeline t (s)", fontsize=8, color=tokens["mute"])
+    ax.set_ylabel("Normalized / φ", fontsize=8, color=tokens["mute"])
+    ax.legend(loc="upper right", fontsize=7, frameon=True, facecolor=tokens["panel_bg"], edgecolor=tokens["grid"], labelcolor=tokens["ink"])
+
+    mf = frames[frame_idx]
+    ax.set_title(
+        f"Monitoring  φ={float(mf.get('porosity', 0.0)):.2f} · σ={float(mf.get('stress_mpa', 0.0)):.1f} MPa · h={float(mf.get('bed_height_mm', 0.0)):.2f} mm",
+        fontsize=8.2,
+        color=tokens["ink"],
+        pad=4,
+    )
+
+
+def _encode_single_video(
+    frames: list[dict[str, Any]],
+    indices: list[int],
+    out_path: Path,
+    *,
+    mode: str,  # "3d_2d_plots" | "3d_2d" | "3d_plots" | "3d" | "2d" | "plots"
+    opts: VideoExportOptions,
+    container_mm: tuple[float, float, float],
+    is_cyl: bool,
+    cyl_r_mm: float,
+    periodic: bool,
+    timeline_cfg: dict[str, Any] | None,
+    stage_k: int,
+    stage_K: int,
+    label: str,
+    progress_cb: Callable[[int, int, int, int, str], None] | None,
+    cancel_check: Callable[[], bool] | None,
+) -> Path:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg not found on PATH")
+
+    width, height = opts.dimensions()
+    dpi = 100
+    tokens = _theme_tokens(opts.theme)
+    base_azim, base_elev = opts.resolve_camera()
+
+    # Precompute global radius range for consistent grain_size colormap
+    all_r = np.concatenate([np.asarray(f["radii_m"], dtype=np.float64) * 1e3 for f in frames if len(f["radii_m"]) > 0])
+    r_range = (float(np.min(all_r)), float(np.max(all_r))) if all_r.size else (0.05, 0.25)
+    cmap_size = plt.get_cmap("viridis")
+    cmap_elev = plt.get_cmap("cividis")
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-f", "rawvideo",
+        "-vcodec", "rawvideo",
+        "-pix_fmt", "rgb24",
+        "-s", f"{width}x{height}",
+        "-r", str(opts.fps),
+        "-i", "pipe:0",
+        "-an",
+        "-c:v", "libx264",
+        "-pix_fmt", "yuv420p",
+        "-crf", "20",
+        "-preset", "fast",
+        "-movflags", "+faststart",
+        str(out_path),
+    ]
+
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    assert proc.stdin is not None
+
+    n_total = len(indices)
+    fig = plt.figure(figsize=(width / dpi, height / dpi), dpi=dpi, facecolor=tokens["fig_bg"])
+    try:
+        for k, fi in enumerate(indices):
+            if cancel_check is not None and cancel_check():
+                proc.kill()
+                proc.wait()
+                out_path.unlink(missing_ok=True)
+                raise TimelineCancelled("Video export cancelled")
+
+            fig.clf()
+            fig.patch.set_facecolor(tokens["fig_bg"])
+            frac = k / max(1, n_total - 1)
+            azim = base_azim + frac * float(opts.turntable_deg)
+            fr = frames[fi]
+
+            if mode == "3d_2d_plots":
+                gs = fig.add_gridspec(2, 2, width_ratios=[1.28, 1.0], height_ratios=[1.05, 0.95], left=0.02, right=0.97, top=0.94, bottom=0.08, wspace=0.14, hspace=0.28)
+                ax3d = fig.add_subplot(gs[:, 0], projection="3d")
+                ax2d = fig.add_subplot(gs[0, 1])
+                axpl = fig.add_subplot(gs[1, 1])
+                _draw_3d_panel(ax3d, fr, container_mm=container_mm, is_cyl=is_cyl, cyl_r_mm=cyl_r_mm, periodic=periodic, opts=opts, azim=azim, elev=base_elev, tokens=tokens, timeline_cfg=timeline_cfg, r_range=r_range, cmap_size=cmap_size, cmap_elev=cmap_elev, px_height=height)
+                _draw_2d_slice_panel(ax2d, fr, container_mm=container_mm, periodic=periodic, opts=opts, tokens=tokens, r_range=r_range, cmap_size=cmap_size, cmap_elev=cmap_elev)
+                _draw_plots_panel(axpl, frames, fi, tokens=tokens, timeline_cfg=timeline_cfg)
+            elif mode == "3d_2d":
+                gs = fig.add_gridspec(1, 2, width_ratios=[1.2, 1.0], left=0.02, right=0.97, top=0.93, bottom=0.06, wspace=0.12)
+                ax3d = fig.add_subplot(gs[0, 0], projection="3d")
+                ax2d = fig.add_subplot(gs[0, 1])
+                _draw_3d_panel(ax3d, fr, container_mm=container_mm, is_cyl=is_cyl, cyl_r_mm=cyl_r_mm, periodic=periodic, opts=opts, azim=azim, elev=base_elev, tokens=tokens, timeline_cfg=timeline_cfg, r_range=r_range, cmap_size=cmap_size, cmap_elev=cmap_elev, px_height=height)
+                _draw_2d_slice_panel(ax2d, fr, container_mm=container_mm, periodic=periodic, opts=opts, tokens=tokens, r_range=r_range, cmap_size=cmap_size, cmap_elev=cmap_elev)
+            elif mode == "3d_plots":
+                gs = fig.add_gridspec(1, 2, width_ratios=[1.15, 1.0], left=0.02, right=0.97, top=0.92, bottom=0.12, wspace=0.16)
+                ax3d = fig.add_subplot(gs[0, 0], projection="3d")
+                axpl = fig.add_subplot(gs[0, 1])
+                _draw_3d_panel(ax3d, fr, container_mm=container_mm, is_cyl=is_cyl, cyl_r_mm=cyl_r_mm, periodic=periodic, opts=opts, azim=azim, elev=base_elev, tokens=tokens, timeline_cfg=timeline_cfg, r_range=r_range, cmap_size=cmap_size, cmap_elev=cmap_elev, px_height=height)
+                _draw_plots_panel(axpl, frames, fi, tokens=tokens, timeline_cfg=timeline_cfg)
+            elif mode == "3d":
+                ax3d = fig.add_axes([0.01, 0.02, 0.98, 0.96], projection="3d")
+                _draw_3d_panel(ax3d, fr, container_mm=container_mm, is_cyl=is_cyl, cyl_r_mm=cyl_r_mm, periodic=periodic, opts=opts, azim=azim, elev=base_elev, tokens=tokens, timeline_cfg=timeline_cfg, r_range=r_range, cmap_size=cmap_size, cmap_elev=cmap_elev, px_height=height)
+            elif mode == "2d":
+                ax2d = fig.add_axes([0.06, 0.06, 0.88, 0.86])
+                _draw_2d_slice_panel(ax2d, fr, container_mm=container_mm, periodic=periodic, opts=opts, tokens=tokens, r_range=r_range, cmap_size=cmap_size, cmap_elev=cmap_elev)
+            elif mode == "plots":
+                axpl = fig.add_axes([0.10, 0.14, 0.86, 0.76])
+                _draw_plots_panel(axpl, frames, fi, tokens=tokens, timeline_cfg=timeline_cfg)
+
+            fig.canvas.draw()
+            rgba = np.asarray(fig.canvas.buffer_rgba())
+            rgb = np.ascontiguousarray(rgba[:height, :width, :3])
+            proc.stdin.write(rgb.tobytes())
+
+            if progress_cb is not None:
+                progress_cb(stage_k, stage_K, k + 1, n_total, f"Encoding {label} ({opts.resolution})")
+
+        proc.stdin.close()
+        stderr_bytes = proc.stderr.read() if proc.stderr is not None else b""
+        ret = proc.wait()
+        if ret != 0:
+            raise RuntimeError(f"ffmpeg failed (exit {ret}): {stderr_bytes.decode('utf-8', errors='replace')[-400:]}")
+    finally:
+        plt.close(fig)
+
+    return out_path
+
+
+def render_video_export(
+    run: Any,
+    opts: VideoExportOptions,
+    exports_dir: Path,
+    *,
+    job_id: str,
+    timeline_cfg: dict[str, Any] | None = None,
+    progress_cb: Callable[[int, int, int, int, str], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
+    """Render either a combined MP4, a single part MP4, or a ZIP of separate MP4s."""
+    opts.validate()
+    if run is None or not getattr(run, "frames", None):
+        raise ValueError("No recorded simulation frames available")
+
+    c = run.container
+    is_cyl = c.shape == "cylinder"
+    cyl_r_mm = float(c.radius_mm or 1.5)
+    w_mm = float(2.0 * cyl_r_mm if is_cyl else c.width_mm)
+    d_mm = float(2.0 * cyl_r_mm if is_cyl else c.depth_mm)
+    h_mm = float(c.height_mm)
+    periodic = getattr(c, "lateral", "fixed") == "periodic"
+
+    indices = _select_frame_indices(run.frames, opts.pacing, opts.max_frames)
+    exports_dir.mkdir(parents=True, exist_ok=True)
+
+    if opts.output_mode == "combined":
+        fname = f"pysedpack_{opts.layout}_{opts.resolution}_{job_id}.mp4"
+        out = exports_dir / fname
+        _encode_single_video(
+            run.frames,
+            indices,
+            out,
+            mode=opts.layout,
+            opts=opts,
+            container_mm=(w_mm, d_mm, h_mm),
+            is_cyl=is_cyl,
+            cyl_r_mm=cyl_r_mm,
+            periodic=periodic,
+            timeline_cfg=timeline_cfg,
+            stage_k=1,
+            stage_K=1,
+            label=opts.layout,
+            progress_cb=progress_cb,
+            cancel_check=cancel_check,
+        )
+        return {
+            "path": str(out),
+            "filename": fname,
+            "media_type": "video/mp4",
+            "bytes": out.stat().st_size,
+            "url": f"/api/export-video/{job_id}/download",
+            "resolution": opts.resolution,
+            "n_frames": len(indices),
+        }
+
+    # Separate mode
+    parts = list(opts.parts)
+    if len(parts) == 1:
+        part = parts[0]
+        fname = f"pysedpack_{part}_{opts.resolution}_{job_id}.mp4"
+        out = exports_dir / fname
+        _encode_single_video(
+            run.frames,
+            indices,
+            out,
+            mode=part,
+            opts=opts,
+            container_mm=(w_mm, d_mm, h_mm),
+            is_cyl=is_cyl,
+            cyl_r_mm=cyl_r_mm,
+            periodic=periodic,
+            timeline_cfg=timeline_cfg,
+            stage_k=1,
+            stage_K=1,
+            label=part,
+            progress_cb=progress_cb,
+            cancel_check=cancel_check,
+        )
+        return {
+            "path": str(out),
+            "filename": fname,
+            "media_type": "video/mp4",
+            "bytes": out.stat().st_size,
+            "url": f"/api/export-video/{job_id}/download",
+            "resolution": opts.resolution,
+            "n_frames": len(indices),
+        }
+
+    # >= 2 parts: render each to standalone MP4 and zip them
+    rendered: list[tuple[str, Path]] = []
+    stage_K = len(parts) + 1
+    for idx, part in enumerate(parts, start=1):
+        part_name = f"pysedpack_{part}_{opts.resolution}.mp4"
+        part_path = exports_dir / f"_{job_id}_{part_name}"
+        _encode_single_video(
+            run.frames,
+            indices,
+            part_path,
+            mode=part,
+            opts=opts,
+            container_mm=(w_mm, d_mm, h_mm),
+            is_cyl=is_cyl,
+            cyl_r_mm=cyl_r_mm,
+            periodic=periodic,
+            timeline_cfg=timeline_cfg,
+            stage_k=idx,
+            stage_K=stage_K,
+            label=part,
+            progress_cb=progress_cb,
+            cancel_check=cancel_check,
+        )
+        rendered.append((part_name, part_path))
+
+    zip_name = f"pysedpack_separate_{opts.resolution}_{job_id}.zip"
+    zip_path = exports_dir / zip_name
+    if progress_cb is not None:
+        progress_cb(stage_K, stage_K, 1, 1, "Bundling separate MP4s into ZIP")
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as zf:
+        for arcname, p in rendered:
+            zf.write(p, arcname=arcname)
+    for _, p in rendered:
+        p.unlink(missing_ok=True)
+
+    return {
+        "path": str(zip_path),
+        "filename": zip_name,
+        "media_type": "application/zip",
+        "bytes": zip_path.stat().st_size,
+        "url": f"/api/export-video/{job_id}/download",
+        "resolution": opts.resolution,
+        "parts": parts,
+        "n_frames": len(indices),
+    }

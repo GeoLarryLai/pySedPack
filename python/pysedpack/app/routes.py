@@ -17,6 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from ..timeline import run_timeline
 from .jobs import Job, JobRunner
 from .state import AppState, _clean_float
+from .video_export import VideoExportOptions, render_video_export
 
 STATIC_DIR = Path(__file__).parent / "static"
 
@@ -289,57 +290,57 @@ def register_routes(app: FastAPI, state: AppState, runner: JobRunner) -> None:
             headers={"Content-Disposition": 'attachment; filename="pysedpack_timeseries.csv"'},
         )
 
-    @app.post("/api/export/mp4")
-    def export_mp4_route(body: dict[str, Any] = Body(default={})):
+    def _start_video_export_job(body: dict[str, Any]) -> dict[str, Any]:
         if state.run is None or not state.run.frames:
             raise HTTPException(404, "Run a simulation first")
-        view = str(body.get("view", "3d_and_2d"))
-        elev = float(body.get("elev", 24.0))
-        azim = float(body.get("azim", -62.0))
-        width = int(body.get("width", 1280))
-        height = int(body.get("height", 720))
-        fps = int(body.get("fps", 24))
-        slice_axis = str(body.get("slice_axis", "y"))
+        sync = bool(body.get("sync", False))
+        try:
+            opts = VideoExportOptions.from_dict(body)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
 
         def _work(job: Job) -> dict[str, Any]:
-            job.update(1, 2, 1, 2, "Preparing MP4 export")
-            try:
-                import matplotlib
-                matplotlib.use("Agg")
-                from ..viz import export_animation
-            except ImportError as exc:
-                raise RuntimeError("MP4 export requires matplotlib (pip install matplotlib)") from exc
+            def _cb(sk: int, sK: int, n: int, N: int, msg: str) -> None:
+                job.update(sk, sK, n, N, msg)
 
-            if job.is_cancelled():
-                from ..timeline import TimelineCancelled
-                raise TimelineCancelled("MP4 export cancelled")
-
-            run = state.run
-            assert run is not None
-            c = run.container
-            g0 = state.config["grains"][0] if state.config.get("grains") else {"d50_um": 250.0}
-            out = state.exports_dir / "pysedpack_animation.mp4"
-            job.update(2, 2, 1, 2, "Encoding 720p H.264 MP4")
-            export_animation(
-                run.frames,
-                out,
-                size=(width, height),
-                fps=fps,
-                crf=22,
-                container_mm=(c.width_mm, c.depth_mm, c.height_mm),
-                d50_m=float(g0.get("d50_um", 250.0)) * 1e-6,
-                grain_names=run.grain_names,
-                slice_axis=slice_axis,
-                view=view if view in ("2d", "3d_and_2d") else "2d",
-                elev=elev,
-                azim=azim,
-                max_frames=min(len(run.frames), 90),
-                workers=1,
+            return render_video_export(
+                state.run,
+                opts,
+                state.exports_dir,
+                job_id=job.id,
+                timeline_cfg=state.config.get("timeline"),
+                progress_cb=_cb,
+                cancel_check=job.is_cancelled,
             )
-            return {"filename": out.name, "url": f"/api/exports/{out.name}", "bytes": out.stat().st_size}
 
-        job = runner.start("Export MP4", _work)
+        job = runner.start("Export Video", _work, sync=sync)
         return {"job": job.as_dict()}
+
+    @app.post("/api/export-video")
+    def export_video_route(body: dict[str, Any] = Body(default={})):
+        return _start_video_export_job(body)
+
+    @app.post("/api/export/mp4")
+    def export_mp4_route(body: dict[str, Any] = Body(default={})):
+        return _start_video_export_job(body)
+
+    @app.post("/api/export-mp4")
+    def export_mp4_alias(body: dict[str, Any] = Body(default={})):
+        return _start_video_export_job(body)
+
+    @app.get("/api/export-video/{job_id}/download")
+    def download_export_video(job_id: str):
+        job = runner.get(job_id)
+        if job is None:
+            raise HTTPException(404, f"Unknown export job {job_id}")
+        if job.state != "done" or not isinstance(job.result, dict):
+            raise HTTPException(409, f"Export job {job_id} is not ready (state={job.state})")
+        out = Path(str(job.result.get("path", "")))
+        if not out.is_file():
+            raise HTTPException(404, "Exported file not found")
+        fname = str(job.result.get("filename", out.name))
+        mtype = str(job.result.get("media_type", "application/octet-stream"))
+        return FileResponse(out, filename=fname, media_type=mtype)
 
     @app.get("/api/exports/{filename}")
     def download_export(filename: str):

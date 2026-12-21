@@ -86,7 +86,7 @@ export class TimelineEditor {
           tr.t_end = +(ns + dur).toFixed(3);
         }
         this.render();
-        this.onCommit(`Move ${this.selected}`);
+        this.onCommit(`Move ${this.selected}`, structuredClone(this.timeline));
       }
     });
   }
@@ -98,6 +98,7 @@ export class TimelineEditor {
   }
 
   setData(timeline, selected) {
+    if (this.drag) return;
     this.timeline = timeline;
     if (selected) this.selected = selected;
     this.render();
@@ -143,7 +144,7 @@ export class TimelineEditor {
     this.selected = key;
     this.render();
     this.onSelect(key);
-    this.onCommit(`Toggle ${meta.name}`);
+    this.onCommit(`Toggle ${meta.name}`, structuredClone(this.timeline));
   }
 
   _validate() {
@@ -298,7 +299,7 @@ export class TimelineEditor {
     this.drag = null;
     this.tipEl.hidden = true;
     if (d.moved) {
-      this.onCommit(`Edit ${d.key} timing`);
+      this.onCommit(`Edit ${d.key} timing`, structuredClone(this.timeline));
     }
   }
 }

@@ -103,18 +103,42 @@ export class VisualPlayer {
     this.scene.add(dl2);
 
     window.addEventListener("resize", () => this.resize());
+    if (typeof ResizeObserver !== "undefined" && !this._ro) {
+      this._ro = new ResizeObserver(() => this.resize());
+      if (this.dom.stage) this._ro.observe(this.dom.stage);
+      if (this.dom.miniSlice?.parentElement) this._ro.observe(this.dom.miniSlice.parentElement);
+      if (this.dom.miniCurves?.parentElement) this._ro.observe(this.dom.miniCurves.parentElement);
+    }
     this.resize();
     this.renderer.setAnimationLoop((now) => this._loop(now));
   }
 
+  _syncMiniCanvas(cv) {
+    if (!cv || !cv.parentElement) return false;
+    const w = Math.max(120, Math.floor(cv.parentElement.clientWidth));
+    const h = Math.max(80, Math.floor(cv.parentElement.clientHeight));
+    if (cv.width !== w || cv.height !== h) {
+      cv.width = w;
+      cv.height = h;
+      return true;
+    }
+    return false;
+  }
+
   resize() {
-    if (!this.renderer) return;
-    const el = this.dom.stage;
-    const w = Math.max(100, el.clientWidth);
-    const h = Math.max(100, el.clientHeight);
-    this.renderer.setSize(w, h, false);
-    this.camera.aspect = w / h;
-    this.camera.updateProjectionMatrix();
+    if (this.renderer && this.dom.stage) {
+      const w = Math.max(100, this.dom.stage.clientWidth);
+      const h = Math.max(100, this.dom.stage.clientHeight);
+      this.renderer.setSize(w, h, false);
+      this.camera.aspect = w / h;
+      this.camera.updateProjectionMatrix();
+    }
+    const c1 = this._syncMiniCanvas(this.dom.miniSlice);
+    const c2 = this._syncMiniCanvas(this.dom.miniCurves);
+    if ((c1 || c2) && this.meta) {
+      this._draw2DSlice(this.curFrame);
+      this._drawCurves(this.curFrame);
+    }
   }
 
   setOptions(partial) {

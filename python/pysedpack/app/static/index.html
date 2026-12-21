@@ -171,12 +171,12 @@
       <!-- Bottom synced mini 2D slice + live time-series curves -->
       <div class="vis-bottom-strip">
         <div class="mini-panel">
-          <div class="mini-head"><span>Live 2D Cross-Section</span><span id="miniSliceLabel" class="mute">y = 50%</span></div>
-          <canvas id="visMiniSlice" width="320" height="150"></canvas>
+          <div class="mini-head"><span>Live 2D Thin Section</span><span id="miniSliceLabel" class="mute">y = 50%</span></div>
+          <div class="mini-canvas-wrap"><canvas id="visMiniSlice" width="360" height="220"></canvas></div>
         </div>
         <div class="mini-panel grow">
           <div class="mini-head"><span>Live Monitoring Curves (Porosity &middot; Stress &middot; Bed Height)</span><span id="miniCurveLabel" class="mute"></span></div>
-          <canvas id="visMiniCurves" width="640" height="150"></canvas>
+          <div class="mini-canvas-wrap"><canvas id="visMiniCurves" width="720" height="220"></canvas></div>
         </div>
       </div>
     </div>
@@ -202,6 +202,115 @@
   <span>Project by Larry Syu-Heng Lai, PhD.</span>
   <span>AGPL-3.0 or later license</span>
 </footer>
+
+<div id="exportModal" class="exp-pop" hidden role="dialog" aria-label="Video Export Options">
+  <div class="exp-head">
+    <strong>Export Options</strong>
+    <button type="button" id="expCloseBtn" class="icon-btn" aria-label="Close">&times;</button>
+  </div>
+  <div class="exp-grid">
+    <div class="exp-group">
+      <h4>1 &middot; Size &amp; Pacing</h4>
+      <div class="row"><label>Resolution</label>
+        <select id="expRes">
+          <option value="360p">360p (640&times;360)</option>
+          <option value="720p" selected>720p (1280&times;720)</option>
+          <option value="1080p">1080p (1920&times;1080)</option>
+        </select>
+      </div>
+      <div class="row"><label>FPS</label>
+        <select id="expFps">
+          <option value="15" selected>15 fps</option>
+          <option value="24">24 fps</option>
+          <option value="30">30 fps</option>
+        </select>
+      </div>
+      <div class="row"><label>Phase pacing</label>
+        <select id="expPacing">
+          <option value="realtime" selected>Real-time</option>
+          <option value="equal">Equal 1:1:1</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="exp-group">
+      <h4>2 &middot; Parts &amp; Layout</h4>
+      <div class="row"><label>Output</label>
+        <select id="expMode">
+          <option value="combined" selected>Combined MP4</option>
+          <option value="separate">Separate MP4s</option>
+        </select>
+      </div>
+      <div id="expCombinedRow" class="row"><label>Layout</label>
+        <select id="expLayout">
+          <option value="3d_2d_plots" selected>3D + 2D + Plots</option>
+          <option value="3d_2d">3D + 2D</option>
+          <option value="3d_plots">3D + Plots</option>
+        </select>
+      </div>
+      <div id="expSeparateRow" class="exp-checks" hidden>
+        <label class="chk"><input type="checkbox" id="expPart3d" checked> 3D View</label>
+        <label class="chk"><input type="checkbox" id="expPart2d" checked> 2D Blue-Epoxy Slice</label>
+        <label class="chk"><input type="checkbox" id="expPartPlots" checked> Monitoring Plots</label>
+      </div>
+    </div>
+
+    <div class="exp-group">
+      <h4>3 &middot; 3D Camera</h4>
+      <div class="row"><label>View</label>
+        <select id="expCam">
+          <option value="current" selected>Current View</option>
+          <option value="iso">Iso</option>
+          <option value="front">Front</option>
+          <option value="side">Side</option>
+          <option value="top">Top</option>
+          <option value="custom">Custom</option>
+        </select>
+      </div>
+      <div id="expCustomCamRow" class="row" hidden>
+        <label>Azim / Elev (&deg;)</label>
+        <input id="expAzim" type="number" step="5" value="-62" style="width:64px">
+        <input id="expElev" type="number" step="5" value="24" style="width:64px">
+      </div>
+      <div class="row"><label>Turntable</label>
+        <select id="expTurntable">
+          <option value="0" selected>Off</option>
+          <option value="45">45&deg;</option>
+          <option value="90">90&deg;</option>
+          <option value="360">360&deg;</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="exp-group">
+      <h4>4 &middot; Style &amp; Overlays</h4>
+      <div class="row"><label>Theme</label>
+        <select id="expTheme">
+          <option value="light" selected>Light / Paper</option>
+          <option value="dark">Dark</option>
+        </select>
+      </div>
+      <div class="row"><label>Grain color</label>
+        <select id="expColor">
+          <option value="species" selected>Species</option>
+          <option value="grain_size">Grain Size</option>
+          <option value="elevation">Elevation</option>
+        </select>
+      </div>
+      <div class="exp-checks exp-checks-2col">
+        <label class="chk"><input type="checkbox" id="expFlowArrows" checked> Flow arrows</label>
+        <label class="chk"><input type="checkbox" id="expBbox" checked> Bounding box</label>
+        <label class="chk"><input type="checkbox" id="expScaleBar" checked> Scale bar</label>
+        <label class="chk"><input type="checkbox" id="expTimeBadge" checked> Time &amp; stage</label>
+        <label class="chk"><input type="checkbox" id="expSliceLine" checked> 2D slice line</label>
+      </div>
+    </div>
+  </div>
+  <div class="exp-foot">
+    <button type="button" id="expDoneBtn">Done</button>
+    <button type="button" id="expRunNowBtn" class="main" style="width:auto;padding:6px 16px">Export MP4</button>
+  </div>
+</div>
 
 <div id="helpPop" class="help-pop" hidden></div>
 <div id="toast"></div>

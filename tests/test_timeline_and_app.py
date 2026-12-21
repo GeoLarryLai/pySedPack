@@ -184,3 +184,190 @@ def test_fastapi_app_end_to_end(tmp_path):
 
     # Cancel endpoint on finished job returns cleanly
     assert client.post(f"/api/jobs/{job['id']}/cancel").status_code == 200
+
+
+def test_tab3_track_toggle_and_drag_persistence(tmp_path):
+    """Toggling a track ON and immediately dragging/resizing its clip persists to /api/state and /api/run."""
+    app = create_app(workdir=tmp_path)
+    client = TestClient(app)
+
+    st0 = client.get("/api/state").json()
+    assert st0["config"]["timeline"]["flow"]["enabled"] is False
+
+    # Step 1: toggle Flow track ON
+    cfg1 = st0["config"]
+    cfg1["timeline"]["flow"]["enabled"] = True
+    st1 = client.post("/api/config", json={**cfg1, "_undo_label": "Toggle Fluid Flow"}).json()
+    assert st1["config"]["timeline"]["flow"]["enabled"] is True
+
+    # Step 2: immediately drag/resize Flow clip window
+    cfg2 = st1["config"]
+    cfg2["timeline"]["flow"]["t_start"] = 0.02
+    cfg2["timeline"]["flow"]["t_end"] = 0.11
+    cfg2["setup"]["n_grains"] = 24
+    cfg2["setup"]["backend"] = "cpu"
+    cfg2["timeline"]["target_frames"] = 12
+    cfg2["timeline"]["max_steps_per_stage"] = 120
+    cfg2["timeline"]["compaction"]["ramp_steps"] = 8
+    st2 = client.post("/api/config", json={**cfg2, "_undo_label": "Edit flow timing"}).json()
+    assert st2["config"]["timeline"]["flow"]["enabled"] is True
+    assert st2["config"]["timeline"]["flow"]["t_start"] == pytest.approx(0.02)
+    assert st2["config"]["timeline"]["flow"]["t_end"] == pytest.approx(0.11)
+
+    # Confirm GET /api/state reflects persisted values
+    st_check = client.get("/api/state").json()
+    assert st_check["config"]["timeline"]["flow"]["enabled"] is True
+    assert st_check["config"]["timeline"]["flow"]["t_start"] == pytest.approx(0.02)
+    assert st_check["config"]["timeline"]["flow"]["t_end"] == pytest.approx(0.11)
+
+    # Run simulation and verify flow track is active in recorded metadata
+    job_res = client.post("/api/run", json={"sync": True}).json()
+    assert job_res["job"]["state"] == "done"
+    meta = client.get("/api/frames/meta").json()
+    assert meta["timeline"]["flow"]["enabled"] is True
+    assert meta["timeline"]["flow"]["t_start"] == pytest.approx(0.02)
+    assert meta["timeline"]["flow"]["t_end"] == pytest.approx(0.11)
+
+    # Undo restores prior timing, Redo restores dragged timing
+    u = client.post("/api/undo").json()
+    assert u["state"]["config"]["timeline"]["flow"]["t_start"] != pytest.approx(0.02)
+    r = client.post("/api/redo").json()
+    assert r["state"]["config"]["timeline"]["flow"]["t_start"] == pytest.approx(0.02)
+
+
+def test_mica_flowing_preset_grain_count_and_settling(tmp_path):
+    """Mica Flowing spawns ~180-240 quartz+mica grains that settle cleanly toward the bed."""
+    from pysedpack.app.presets import get_preset
+    from pysedpack.app.state import AppState
+
+    p = get_preset("mica_flowing")
+    assert 180 <= p["setup"]["n_grains"] <= 240
+
+    st = AppState(workdir=tmp_path)
+    st.load_preset("mica_flowing")
+    st.config["setup"]["backend"] = "cpu"
+    st.config["timeline"]["target_frames"] = 16
+    st.config["timeline"]["compaction"]["ramp_steps"] = 12
+
+    sim, tl = st.build_simulation()
+    run = run_timeline(sim, tl)
+    assert len(run.frames) >= 12
+    final_pos = run.frames[-1]["positions_m"]
+    assert final_pos.shape[0] >= 180
+    # Grains should settle cleanly toward the lower portion of the container (not stuck near top)
+    h_m = run.container.height_mm * 1e-3
+    median_z = float(np.median(final_pos[:, 2]))
+    assert median_z < 0.55 * h_m
+
+
+def test_video_export_validation_and_360p_combined_and_separate_zip(tmp_path):
+    """Validate VideoExportOptions and verify real 360p combined MP4 + separate-parts ZIP via ffprobe."""
+    import json
+    import shutil
+    import subprocess
+    import zipfile
+    from pysedpack.app.video_export import VideoExportOptions
+
+    # Validation checks
+    opts_default = VideoExportOptions.from_dict({})
+    assert opts_default.resolution == "720p"
+    assert opts_default.dimensions() == (1280, 720)
+    assert opts_default.fps == 15
+
+    with pytest.raises(ValueError, match="Unsupported resolution"):
+        VideoExportOptions.from_dict({"resolution": "4k"})
+    with pytest.raises(ValueError, match="Select at least one part"):
+        VideoExportOptions.from_dict({"output_mode": "separate", "parts": []})
+
+    if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
+        pytest.skip("ffmpeg/ffprobe not installed")
+
+    app = create_app(workdir=tmp_path)
+    client = TestClient(app)
+
+    # Fast small simulation
+    cfg = client.get("/api/state").json()["config"]
+    cfg["setup"]["n_grains"] = 30
+    cfg["setup"]["backend"] = "cpu"
+    cfg["timeline"]["flow"]["enabled"] = True
+    cfg["timeline"]["target_frames"] = 10
+    cfg["timeline"]["max_steps_per_stage"] = 120
+    cfg["timeline"]["compaction"]["ramp_steps"] = 8
+    client.post("/api/config", json={**cfg, "_undo_label": "Export test setup"})
+    run_res = client.post("/api/run", json={"sync": True}).json()
+    assert run_res["job"]["state"] == "done"
+
+    def _ffprobe_stream(path):
+        out = subprocess.check_output(
+            [
+                "ffprobe", "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "stream=codec_name,width,height,nb_frames",
+                "-of", "json", str(path),
+            ],
+            text=True,
+        )
+        return json.loads(out)["streams"][0]
+
+    # 1. Combined 360p MP4 (Equal 1:1:1 pacing, Dark theme, Grain Size coloring)
+    exp1 = client.post(
+        "/api/export-video",
+        json={
+            "sync": True,
+            "resolution": "360p",
+            "fps": 15,
+            "pacing": "equal",
+            "output_mode": "combined",
+            "layout": "3d_2d_plots",
+            "camera_preset": "iso",
+            "turntable_deg": 45,
+            "theme": "dark",
+            "color_by": "grain_size",
+            "show_flow_arrows": True,
+            "max_frames": 8,
+        },
+    ).json()
+    job1 = exp1["job"]
+    assert job1["state"] == "done", job1.get("error")
+    dl1 = client.get(f"/api/export-video/{job1['id']}/download")
+    assert dl1.status_code == 200
+    mp4_path = tmp_path / "combined_360p.mp4"
+    mp4_path.write_bytes(dl1.content)
+    s1 = _ffprobe_stream(mp4_path)
+    assert s1["codec_name"] == "h264"
+    assert int(s1["width"]) == 640
+    assert int(s1["height"]) == 360
+    assert int(s1["nb_frames"]) >= 4
+
+    # 2. Separate MP4s ZIP (3D + 2D at 360p)
+    exp2 = client.post(
+        "/api/export-video",
+        json={
+            "sync": True,
+            "resolution": "360p",
+            "fps": 15,
+            "pacing": "realtime",
+            "output_mode": "separate",
+            "parts": ["3d", "2d"],
+            "camera_preset": "front",
+            "theme": "light",
+            "color_by": "elevation",
+            "max_frames": 6,
+        },
+    ).json()
+    job2 = exp2["job"]
+    assert job2["state"] == "done", job2.get("error")
+    dl2 = client.get(f"/api/export-video/{job2['id']}/download")
+    assert dl2.status_code == 200
+    zip_path = tmp_path / "separate_360p.zip"
+    zip_path.write_bytes(dl2.content)
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        names = sorted(zf.namelist())
+        assert names == ["pysedpack_2d_360p.mp4", "pysedpack_3d_360p.mp4"]
+        for name in names:
+            extracted = tmp_path / name
+            extracted.write_bytes(zf.read(name))
+            si = _ffprobe_stream(extracted)
+            assert si["codec_name"] == "h264"
+            assert int(si["width"]) == 640
+            assert int(si["height"]) == 360
+            assert int(si["nb_frames"]) >= 4

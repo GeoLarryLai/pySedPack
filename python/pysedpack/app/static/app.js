@@ -59,7 +59,27 @@ let busy = false;
 let activeJobId = null;
 let sliceAxis = "y";
 let sliceFrac = 0.5;
-let lastMp4Url = null;
+let lastExportResult = null;
+let _configQueue = Promise.resolve();
+const exportOpts = {
+  resolution: "720p",
+  fps: 15,
+  pacing: "realtime",
+  output_mode: "combined",
+  layout: "3d_2d_plots",
+  parts: ["3d", "2d", "plots"],
+  camera_preset: "current",
+  azim: -62,
+  elev: 24,
+  turntable_deg: 0,
+  theme: "light",
+  color_by: "species",
+  show_flow_arrows: true,
+  show_bounding_box: true,
+  show_scale_bar: true,
+  show_time_badge: true,
+  show_slice_line: true,
+};
 
 function toast(msg, err = false) {
   const d = document.createElement("div");
@@ -157,9 +177,18 @@ async function runJob(url, body) {
   }
 }
 
-async function pushConfig(label) {
-  ST = await api("POST", "/api/config", { ...ST.config, _undo_label: label });
-  updateTopBar();
+function pushConfig(label) {
+  const payload = { ...structuredClone(ST.config), _undo_label: label };
+  const task = _configQueue.then(async () => {
+    ST = await api("POST", "/api/config", payload);
+    updateTopBar();
+    if (curStep === 2 && !tlEditor.drag) {
+      tlEditor.setData(ST.config.timeline, selectedTrack);
+    }
+    return ST;
+  });
+  _configQueue = task.catch(() => {});
+  return task;
 }
 
 // Timeline & 3D Player instances
@@ -175,9 +204,14 @@ const tlEditor = new TimelineEditor({
     selectedTrack = key;
     if (curStep === 2) renderSidePanel();
   },
-  onCommit: async (label) => {
+  onCommit: async (label, snapshot) => {
+    if (snapshot) {
+      ST.config.timeline = structuredClone(snapshot);
+    }
     await pushConfig(label);
-    if (curStep === 2) renderSidePanel();
+    if (curStep === 2 && !tlEditor.drag) {
+      renderSidePanel();
+    }
   },
 });
 
@@ -236,6 +270,8 @@ function updateTopBar() {
 }
 
 function goStep(idx) {
+  const expModal = $("exportModal");
+  if (expModal && idx !== 4) expModal.hidden = true;
   curStep = idx;
   STEPS.forEach((s, i) => {
     $(s.view).hidden = i !== idx;
@@ -558,9 +594,10 @@ function renderSidePanel() {
       const el = $(id);
       if (!el) return;
       el.onchange = async () => {
-        if (nullable && el.value === "") tr[key] = null;
-        else tr[key] = num ? Number(el.value) : el.value;
-        tlEditor.render();
+        const curTr = ST.config.timeline[selectedTrack];
+        if (nullable && el.value === "") curTr[key] = null;
+        else curTr[key] = num ? Number(el.value) : el.value;
+        tlEditor.setData(ST.config.timeline, selectedTrack);
         await pushConfig(`Edit ${selectedTrack} ${key}`);
         renderSidePanel();
       };
@@ -579,8 +616,8 @@ function renderSidePanel() {
     bindTr("tCompS", "target_stress_mpa", true);
     bindTr("tCompAng", "platen_angle_deg", true);
     bindTr("tCompMode", "mode");
-    $("tFrames").onchange = async (e) => { tl.target_frames = Math.max(12, Number(e.target.value)); await pushConfig("Set frame count"); };
-    $("tMaxSteps").onchange = async (e) => { tl.max_steps_per_stage = Math.max(200, Number(e.target.value)); await pushConfig("Set step cap"); };
+    $("tFrames").onchange = async (e) => { ST.config.timeline.target_frames = Math.max(12, Number(e.target.value)); await pushConfig("Set frame count"); };
+    $("tMaxSteps").onchange = async (e) => { ST.config.timeline.max_steps_per_stage = Math.max(200, Number(e.target.value)); await pushConfig("Set step cap"); };
     $("helpBar").textContent = "Arrange tracks on the timeline, then press Run simulation.";
   } else if (curStep === 3) {
     titleEl.textContent = "4 · Thin Section & Poro-Perm";
@@ -616,28 +653,28 @@ function renderSidePanel() {
   } else if (curStep === 4) {
     titleEl.textContent = "5 · Visual";
     const canMp4 = Boolean(ST.capabilities?.matplotlib?.ok && ST.capabilities?.ffmpeg?.ok);
-    mainBtn.textContent = "Export MP4 (720p)";
-    mainBtn.disabled = busy || !canMp4 || !hasRun();
-    mainBtn.onclick = async () => {
-      const ang = player.getCameraAngles();
-      const res = await runJob("/api/export/mp4", {
-        view: player.opts.viewMode === "2d" ? "2d" : "3d_and_2d",
-        elev: ang.elev,
-        azim: ang.azim,
-        width: 1280,
-        height: 720,
-        fps: 24,
-        slice_axis: player.opts.sliceAxis,
-      });
-      if (res && res.url) {
-        lastMp4Url = res.url;
-        toast(`MP4 ready (${Math.round(res.bytes / 1024)} KB)`);
-        renderSidePanel();
-      }
+    const updateExportCta = () => {
+      const sepZip = exportOpts.output_mode === "separate" && exportOpts.parts.length >= 2;
+      const lbl = sepZip ? `Export ZIP (${exportOpts.resolution})` : `Export MP4 (${exportOpts.resolution})`;
+      mainBtn.textContent = lbl;
+      const runNow = $("expRunNowBtn");
+      if (runNow) runNow.textContent = lbl;
     };
+    updateExportCta();
+    mainBtn.disabled = busy || !canMp4 || !hasRun();
+    mainBtn.onclick = () => startVideoExport();
+
     body.innerHTML = `
       ${canMp4 ? "" : `<div class="card disabled-feature"><div class="hint">MP4 export needs <code>pip install matplotlib</code> and <code>ffmpeg</code></div></div>`}
-      ${lastMp4Url ? `<div class="card"><a href="${lastMp4Url}" download style="color:var(--accent);font-weight:600">Download exported 720p MP4</a></div>` : ""}
+      <div class="exp-quick-row">
+        <select id="vQuickRes" title="Export resolution">
+          <option value="360p" ${exportOpts.resolution==="360p"?"selected":""}>360p</option>
+          <option value="720p" ${exportOpts.resolution==="720p"?"selected":""}>720p</option>
+          <option value="1080p" ${exportOpts.resolution==="1080p"?"selected":""}>1080p</option>
+        </select>
+        <button type="button" id="vExpOptsBtn">Export Options &#9662;</button>
+      </div>
+      ${lastExportResult ? `<div class="card"><a href="${lastExportResult.url}" download="${lastExportResult.filename}" style="color:var(--accent);font-weight:600">Download ${lastExportResult.filename}</a> <span class="mute">(${Math.round(lastExportResult.bytes / 1024)} KB)</span></div>` : ""}
       <h3>Display</h3>
       <div class="row"><label>View mode</label>
         <select id="vMode">
@@ -663,6 +700,16 @@ function renderSidePanel() {
         <label class="chk"><input type="checkbox" id="ovFlow" ${player.opts.showFlow?"checked":""}> Flow profile</label>
       </div>
     `;
+    $("vQuickRes").onchange = (e) => {
+      exportOpts.resolution = e.target.value;
+      if ($("expRes")) $("expRes").value = exportOpts.resolution;
+      updateExportCta();
+    };
+    $("vExpOptsBtn").onclick = () => {
+      const m = $("exportModal");
+      syncExportModalFromState();
+      m.hidden = !m.hidden;
+    };
     $("vMode").onchange = (e) => player.setOptions({ viewMode: e.target.value });
     $("vColor").onchange = (e) => player.setOptions({ colorBy: e.target.value });
     $("vAxis").onchange = (e) => player.setOptions({ sliceAxis: e.target.value });
@@ -671,9 +718,103 @@ function renderSidePanel() {
     $("ovPlaten").onchange = (e) => player.setOptions({ showPlaten: e.target.checked });
     $("ovSlice").onchange = (e) => player.setOptions({ showSlice: e.target.checked });
     $("ovFlow").onchange = (e) => player.setOptions({ showFlow: e.target.checked });
-    $("helpBar").textContent = "Drag to rotate, scroll to zoom, right-drag to pan. Scrub the slider to inspect any time step.";
+    $("helpBar").textContent = "Drag to rotate, scroll to zoom, right-drag to pan. Export 360p/720p/1080p MP4 from the right panel.";
   }
 }
+
+function syncExportModalFromState() {
+  $("expRes").value = exportOpts.resolution;
+  $("expFps").value = String(exportOpts.fps);
+  $("expPacing").value = exportOpts.pacing;
+  $("expMode").value = exportOpts.output_mode;
+  $("expLayout").value = exportOpts.layout;
+  $("expCombinedRow").hidden = exportOpts.output_mode !== "combined";
+  $("expSeparateRow").hidden = exportOpts.output_mode !== "separate";
+  $("expPart3d").checked = exportOpts.parts.includes("3d");
+  $("expPart2d").checked = exportOpts.parts.includes("2d");
+  $("expPartPlots").checked = exportOpts.parts.includes("plots");
+  $("expCam").value = exportOpts.camera_preset;
+  $("expCustomCamRow").hidden = exportOpts.camera_preset !== "custom";
+  $("expAzim").value = String(exportOpts.azim);
+  $("expElev").value = String(exportOpts.elev);
+  $("expTurntable").value = String(exportOpts.turntable_deg);
+  $("expTheme").value = exportOpts.theme;
+  $("expColor").value = exportOpts.color_by;
+  $("expFlowArrows").checked = exportOpts.show_flow_arrows;
+  $("expBbox").checked = exportOpts.show_bounding_box;
+  $("expScaleBar").checked = exportOpts.show_scale_bar;
+  $("expTimeBadge").checked = exportOpts.show_time_badge;
+  $("expSliceLine").checked = exportOpts.show_slice_line;
+}
+
+function readExportModalToState() {
+  exportOpts.resolution = $("expRes").value;
+  exportOpts.fps = Number($("expFps").value) || 15;
+  exportOpts.pacing = $("expPacing").value;
+  exportOpts.output_mode = $("expMode").value;
+  exportOpts.layout = $("expLayout").value;
+  const parts = [];
+  if ($("expPart3d").checked) parts.push("3d");
+  if ($("expPart2d").checked) parts.push("2d");
+  if ($("expPartPlots").checked) parts.push("plots");
+  exportOpts.parts = parts;
+  exportOpts.camera_preset = $("expCam").value;
+  exportOpts.azim = Number($("expAzim").value) || -62;
+  exportOpts.elev = Number($("expElev").value) || 24;
+  exportOpts.turntable_deg = Number($("expTurntable").value) || 0;
+  exportOpts.theme = $("expTheme").value;
+  exportOpts.color_by = $("expColor").value;
+  exportOpts.show_flow_arrows = $("expFlowArrows").checked;
+  exportOpts.show_bounding_box = $("expBbox").checked;
+  exportOpts.show_scale_bar = $("expScaleBar").checked;
+  exportOpts.show_time_badge = $("expTimeBadge").checked;
+  exportOpts.show_slice_line = $("expSliceLine").checked;
+  $("expCombinedRow").hidden = exportOpts.output_mode !== "combined";
+  $("expSeparateRow").hidden = exportOpts.output_mode !== "separate";
+  $("expCustomCamRow").hidden = exportOpts.camera_preset !== "custom";
+  if ($("vQuickRes")) $("vQuickRes").value = exportOpts.resolution;
+  if (curStep === 4) {
+    const sepZip = exportOpts.output_mode === "separate" && exportOpts.parts.length >= 2;
+    const lbl = sepZip ? `Export ZIP (${exportOpts.resolution})` : `Export MP4 (${exportOpts.resolution})`;
+    $("mainBtn").textContent = lbl;
+    $("expRunNowBtn").textContent = lbl;
+  }
+}
+
+async function startVideoExport() {
+  if (exportOpts.output_mode === "separate" && exportOpts.parts.length === 0) {
+    toast("Select at least one part to export", true);
+    return;
+  }
+  $("exportModal").hidden = true;
+  const ang = player.getCameraAngles();
+  const payload = {
+    ...exportOpts,
+    azim: exportOpts.camera_preset === "current" ? ang.azim : exportOpts.azim,
+    elev: exportOpts.camera_preset === "current" ? ang.elev : exportOpts.elev,
+    slice_axis: player.opts.sliceAxis,
+    slice_frac: player.opts.sliceFrac,
+  };
+  const res = await runJob("/api/export-video", payload);
+  if (res && res.url) {
+    lastExportResult = res;
+    toast(`Export ready: ${res.filename} (${Math.round(res.bytes / 1024)} KB)`);
+    renderSidePanel();
+  }
+}
+
+// Wire Export Options modal controls once
+for (const id of [
+  "expRes", "expFps", "expPacing", "expMode", "expLayout",
+  "expPart3d", "expPart2d", "expPartPlots",
+  "expCam", "expAzim", "expElev", "expTurntable",
+  "expTheme", "expColor", "expFlowArrows", "expBbox", "expScaleBar", "expTimeBadge", "expSliceLine",
+]) {
+  $(id)?.addEventListener("change", readExportModalToState);
+}
+$("expCloseBtn")?.addEventListener("click", () => { $("exportModal").hidden = true; });
+$("expDoneBtn")?.addEventListener("click", () => { $("exportModal").hidden = true; });
+$("expRunNowBtn")?.addEventListener("click", () => startVideoExport());
 
 async function triggerDownload(url, fallbackName) {
   const res = await fetch(url, { method: "POST" });
