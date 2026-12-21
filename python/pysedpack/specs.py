@@ -214,6 +214,15 @@ class FluidSpec:
     drag_c2: float = 0.4
     hindered_exponent: float = 3.7
     enabled: bool = True
+    # Display-only boundary-layer flow profile (does not change the physics).
+    avg_velocity_mps: float = 0.0
+    lateral_drag: str = "open"
+
+    def __post_init__(self) -> None:
+        if self.lateral_drag not in ("open", "banks", "walls"):
+            raise ValueError("lateral_drag must be 'open', 'banks' or 'walls'")
+        if self.avg_velocity_mps < 0.0:
+            raise ValueError("avg_velocity_mps must be >= 0")
 
     @property
     def kinematic_viscosity_m2_s(self) -> float:

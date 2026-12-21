@@ -199,3 +199,62 @@ def test_export_animation_3d_and_2d_view(tmp_path):
         assert int(s["nb_frames"]) == 6
     with pytest.raises(ValueError):
         viz.export_animation(frames, tmp_path / "bad.mp4", view="4d")
+
+
+def test_stage_weighted_animation_pacing():
+    frames = []
+    for stage, n in (("settling", 60), ("vibration", 36), ("compaction", 40)):
+        for k in range(n):
+            frames.append({"stage": stage, "step": len(frames)})
+    idx = viz._stage_weighted_indices(frames, 90, {"settling": 1.0, "vibration": 1.0, "compaction": 1.0})
+    st = [frames[i]["stage"] for i in idx]
+    assert idx == sorted(idx) and idx[0] == 0 and idx[-1] == len(frames) - 1
+    assert {s: st.count(s) for s in set(st)} == {"settling": 30, "vibration": 30, "compaction": 30}
+    idx2 = viz._stage_weighted_indices(frames, 60, {"settling": 1.0, "vibration": 2.0, "compaction": 1.0})
+    st2 = [frames[i]["stage"] for i in idx2]
+    assert st2.count("vibration") == 30 and st2.count("settling") == 15
+
+
+@pytest.mark.skipif(__import__("shutil").which("ffmpeg") is None, reason="ffmpeg not installed")
+def test_export_animation_stage_weights(tmp_path):
+    import json
+    import shutil
+    import subprocess
+
+    frames = _frames(6)
+    stages = ["settling", "settling", "vibration", "vibration", "compaction", "compaction"]
+    for fr, st in zip(frames, stages):
+        fr["stage"] = st
+    out = viz.export_animation(frames, tmp_path / "paced.mp4", view="3d_and_2d", size=(640, 360),
+                               fps=6, hold_seconds=0.0, workers=1,
+                               stage_weights={"settling": 1.0, "vibration": 1.0, "compaction": 1.0},
+                               max_frames=6)
+    assert out.exists() and out.stat().st_size > 0
+    if shutil.which("ffprobe"):
+        info = json.loads(subprocess.check_output([
+            "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+            "stream=nb_frames", "-of", "json", str(out)]))
+        assert int(info["streams"][0]["nb_frames"]) == 6
+
+
+def test_flow_profile_normalization_and_lateral_drag():
+    z_bed, z_top, vbar = 1.0, 5.0, 0.03
+    for p in (1.0 / 7.0, 1.0 / 4.0):
+        z = np.linspace(z_bed, z_top, 20001)
+        u = viz.flow_profile_velocity(z, z_bed, z_top, vbar, exponent=p)
+        assert u[0] == 0.0
+        assert u[-1] == pytest.approx((1.0 + p) * vbar)
+        assert np.trapezoid(u, z) / (z_top - z_bed) == pytest.approx(vbar, rel=1e-3)
+        assert np.all(np.diff(u) >= 0.0)
+    assert np.all(viz.flow_profile_velocity([0.5], z_bed, z_top, vbar) == 0.0)
+    y = np.array([-1.0, -0.5, 0.0, 0.5, 1.0])
+    assert np.all(viz.lateral_drag_factor(y, 1.0, "open") == 1.0)
+    banks = viz.lateral_drag_factor(y, 1.0, "banks")
+    assert banks[0] == 0.0 and banks[-1] == 0.0 and banks[2] == 1.0
+    assert np.allclose(banks, viz.lateral_drag_factor(y, 1.0, "walls"))
+    with pytest.raises(ValueError):
+        viz.lateral_drag_factor(y, 1.0, "sides")
+    f = psp.FluidSpec.water(flow="uniform", velocity_m_s=(0.03, 0.0, 0.0))
+    assert f.avg_velocity_mps == 0.0 and f.lateral_drag == "open"
+    with pytest.raises(ValueError):
+        psp.FluidSpec(lateral_drag="sides")
