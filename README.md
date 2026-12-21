@@ -1,3 +1,5 @@
+<p align="center"><img src="image/logo.png" alt="pySedPack" width="220"></p>
+
 # pySedPack
 
 **pySedPack** is a Python package (import name `pysedpack`) that simulates how sediment settles and then compacts. It uses the Discrete Element Method (DEM) to model grain-scale deposition, burial and mechanical compaction. From the resulting packings it estimates porosity, Intergranular Volume (IGV) and permeability. A compiled Rust core does the heavy computation. The Python layer is a thin, NumPy-friendly interface.
