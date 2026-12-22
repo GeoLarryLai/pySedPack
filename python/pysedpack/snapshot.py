@@ -62,9 +62,11 @@ class StaticHeader:
     radii: list[float]
     mat_ids: list[int]
     container: dict[str, Any]
+    # Optional full app parameter set (JSON) so one .sedpack = one self-contained project.
+    app_config: Optional[dict[str, Any]] = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        d: dict[str, Any] = {
             "version": int(self.version),
             "precision": str(self.precision),
             "units": self.units.to_dict(),
@@ -73,6 +75,9 @@ class StaticHeader:
             "mat_ids": [int(m) for m in self.mat_ids],
             "container": self.container,
         }
+        if self.app_config is not None:
+            d["app_config"] = self.app_config
+        return d
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "StaticHeader":
@@ -84,6 +89,7 @@ class StaticHeader:
             radii=[float(r) for r in d["radii"]],
             mat_ids=[int(m) for m in d["mat_ids"]],
             container=dict(d.get("container", {})),
+            app_config=dict(d["app_config"]) if isinstance(d.get("app_config"), dict) else None,
         )
 
 
@@ -405,3 +411,60 @@ class SedpackReader:
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
+
+
+def embed_app_config(path: str | os.PathLike[str], app_config: Optional[dict[str, Any]]) -> bool:
+    """Rewrite the static header of a .sedpack so it carries ``app_config`` (returns True if changed).
+
+    All chunks are copied verbatim; footer frame offsets are shifted by the change in header size.
+    Passing ``None`` leaves the file untouched.
+    """
+    if app_config is None:
+        return False
+    p = Path(path)
+    data = p.read_bytes()
+    magic, version, hdr_len = _FILE_HDR_STRUCT.unpack_from(data, 0)
+    if magic != FILE_MAGIC:
+        raise ValueError(f"Invalid .sedpack magic: {magic!r}")
+    if version != FORMAT_VERSION:
+        raise ValueError(f"Unsupported .sedpack format version: {version}")
+    hdr_start = _FILE_HDR_STRUCT.size
+    hdr = json.loads(data[hdr_start : hdr_start + hdr_len].decode("utf-8"))
+    if hdr.get("app_config") == app_config:
+        return False
+    hdr["app_config"] = app_config
+    new_hdr = json.dumps(hdr, separators=(",", ":")).encode("utf-8")
+    old_start = _align_up(hdr_start + hdr_len, CHUNK_ALIGN)
+    new_start = _align_up(hdr_start + len(new_hdr), CHUNK_ALIGN)
+    delta = new_start - old_start
+
+    body = data[old_start:]
+    has_footer = False
+    if len(data) >= old_start + _TRAILER_STRUCT.size:
+        footer_offset, end_magic = _TRAILER_STRUCT.unpack_from(data, len(data) - _TRAILER_STRUCT.size)
+        has_footer = end_magic == END_MAGIC
+    if has_footer and delta:
+        rel = int(footer_offset) - old_start
+        ctype, plen, step, _ck, _r = _CHUNK_HDR_STRUCT.unpack_from(body, rel)
+        if ctype == CHUNK_FOOTER:
+            index = json.loads(body[rel + _CHUNK_HDR_STRUCT.size : rel + _CHUNK_HDR_STRUCT.size + plen].decode("utf-8"))
+            for item in index:
+                item["offset"] = int(item["offset"]) + delta
+            payload = json.dumps(index, separators=(",", ":")).encode("utf-8")
+            tail_pad_start = _align_up(rel + _CHUNK_HDR_STRUCT.size + plen, CHUNK_ALIGN)
+            tail = body[tail_pad_start : len(body) - _TRAILER_STRUCT.size]
+            new_chunk = _CHUNK_HDR_STRUCT.pack(ctype, len(payload), step, fnv1a_64(payload), 0) + payload
+            new_chunk += b"\x00" * (_align_up(len(new_chunk), CHUNK_ALIGN) - len(new_chunk))
+            body = body[:rel] + new_chunk + tail + _TRAILER_STRUCT.pack(int(footer_offset) + delta, END_MAGIC)
+        else:
+            has_footer = False
+
+    out = bytearray()
+    out += _FILE_HDR_STRUCT.pack(FILE_MAGIC, FORMAT_VERSION, len(new_hdr))
+    out += new_hdr
+    out += b"\x00" * (new_start - len(out))
+    out += body
+    tmp = p.with_name(p.name + ".tmp")
+    tmp.write_bytes(bytes(out))
+    os.replace(tmp, p)
+    return True

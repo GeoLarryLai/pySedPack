@@ -393,8 +393,6 @@ class Simulation:
             pre_d_um.append(dd)
         if any(g.sorting_phi > 0.0 for g in self.grains) and pre_d_um:
             r_max = 0.5 * units.to_dim_length_um(max(pre_d_um))
-        has_polyhedra = any(g.shape == "polyhedron" for g in self.grains)
-        has_bonded = any(g.ductile_mode == "bonded" for g in self.grains)
         has_clumps = any(
             g.shape in ("ellipsoid", "platy", "angular") or g.ductile_mode == "bonded" for g in self.grains
         )
@@ -447,7 +445,6 @@ class Simulation:
                 n_layers_max = lay2
                 dx = (w_dim - 2.0 * r_max) / max(nx, 1)
                 dy = (d_dim - 2.0 * r_max) / max(ny, 1)
-                per_layer = nx * ny
                 order = np.argsort(-np.asarray(pre_d_um))  # largest first -> lowest layers
                 rain_slot_override = np.empty(self.n_grains, dtype=int)
                 for slot, gi in enumerate(order):

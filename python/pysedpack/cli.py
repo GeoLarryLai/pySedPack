@@ -15,7 +15,7 @@ import argparse
 import importlib
 import json
 import sys
-from typing import Any, Callable
+from typing import Any
 
 LICENSE = "AGPL-3.0-or-later"
 ADDONS = ("pyvista", "porespy", "openpnm", "matplotlib")
@@ -54,27 +54,6 @@ def _jsonable(obj: Any) -> Any:
 
 def _emit_json(data: Any) -> None:
     print(json.dumps(_jsonable(data), indent=2, sort_keys=True))
-
-
-def _get_metric(result: Any, name: str) -> Any:
-    """Read a metric from a dict or an object (attribute or zero-arg method)."""
-    if isinstance(result, dict):
-        return result.get(name)
-    value = getattr(result, name, None)
-    if callable(value):
-        try:
-            value = value()
-        except Exception:
-            value = None
-    return value
-
-
-def _first_attr(obj: Any, names: tuple[str, ...]) -> Callable[..., Any] | None:
-    for name in names:
-        fn = getattr(obj, name, None)
-        if callable(fn):
-            return fn
-    return None
 
 
 def _fmt(value: Any) -> str:

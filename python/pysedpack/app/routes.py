@@ -4,7 +4,9 @@
 
 from __future__ import annotations
 
+import copy
 import csv
+import shutil
 import io
 import json
 from pathlib import Path
@@ -14,6 +16,7 @@ from fastapi import Body, FastAPI, File, HTTPException, Query, Response, UploadF
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from ..snapshot import SedpackReader, embed_app_config
 from ..timeline import run_timeline
 from .jobs import Job, JobRunner
 from .state import AppState, _clean_float
@@ -115,8 +118,13 @@ def register_routes(app: FastAPI, state: AppState, runner: JobRunner) -> None:
             except Exception as exc:
                 raise HTTPException(400, f"Invalid JSON: {exc}") from exc
             state.apply_config(data, label=f"Import {file.filename}")
+            if isinstance(data, dict) and isinstance(data.get("preset_id"), str):
+                state.preset_id = data["preset_id"]
+            state.clear_results()
             state.doc_label = f"Setup: {file.filename}"
-            return state.public_state()
+            out = state.public_state()
+            out["imported"] = {"kind": "json", "name": file.filename}
+            return out
         if fname.endswith(".sedpack"):
             dst = state.workdir / Path(file.filename or "upload.sedpack").name
             dst.write_bytes(raw)
@@ -125,7 +133,14 @@ def register_routes(app: FastAPI, state: AppState, runner: JobRunner) -> None:
                 state.poroperm_result = _compute_poroperm_dict(state, use_pnm=False)
             except Exception as exc:
                 raise HTTPException(400, f"Could not load .sedpack: {exc}") from exc
-            return state.public_state()
+            out = state.public_state()
+            out["imported"] = {
+                "kind": "sedpack",
+                "name": file.filename,
+                "n_frames": int(state.run.frames and len(state.run.frames) or 0) if state.run else 0,
+                "has_app_config": bool(state.loaded_app_config),
+            }
+            return out
         raise HTTPException(400, "Upload a .json setup file or a .sedpack snapshot")
 
     @app.get("/api/export/config")
@@ -154,6 +169,7 @@ def register_routes(app: FastAPI, state: AppState, runner: JobRunner) -> None:
                 snapshot_path=snap_out,
                 progress_cb=_cb,
                 cancel_check=job.is_cancelled,
+                app_config=copy.deepcopy(state.config),
             )
             state.store_run(run)
             try:
@@ -286,6 +302,16 @@ def register_routes(app: FastAPI, state: AppState, runner: JobRunner) -> None:
         if state.run is None or state.run.snapshot_path is None or not Path(state.run.snapshot_path).is_file():
             raise HTTPException(404, "No .sedpack snapshot available")
         p = Path(state.run.snapshot_path)
+        # Guarantee one self-contained project file (parameters + frames), even for older snapshots.
+        try:
+            with SedpackReader(p) as reader:
+                has_cfg = reader.header.app_config is not None
+        except Exception:
+            has_cfg = True
+        if not has_cfg:
+            p = state.exports_dir / "pysedpack_run.sedpack"
+            shutil.copyfile(Path(state.run.snapshot_path), p)
+            embed_app_config(p, copy.deepcopy(state.config))
         return FileResponse(p, filename="pysedpack_run.sedpack", media_type="application/octet-stream")
 
     @app.post("/api/export/csv")
@@ -461,14 +487,6 @@ def register_routes(app: FastAPI, state: AppState, runner: JobRunner) -> None:
         fname = str(job.result.get("filename", out.name))
         mtype = str(job.result.get("media_type", "application/octet-stream"))
         return FileResponse(out, filename=fname, media_type=mtype)
-
-    @app.get("/api/exports/{filename}")
-    def download_export(filename: str):
-        safe = Path(filename).name
-        p = state.exports_dir / safe
-        if not p.is_file():
-            raise HTTPException(404, "Export file not found")
-        return FileResponse(p, filename=safe)
 
     @app.post("/api/quit")
     def quit_app():

@@ -168,6 +168,7 @@ class AppState:
         self.deform_bin: bytes | None = None
         self.last_error: str | None = None
         self.doc_label: str = "Preset: Mature Quartz"
+        self.loaded_app_config: bool = False
 
     @staticmethod
     def _config_from_preset(name: str) -> dict[str, Any]:
@@ -605,6 +606,23 @@ class AppState:
             )
             self.store_run(fake_run)
             self.doc_label = f"Snapshot: {path.name}"
+            self.loaded_app_config = self._restore_app_config(hdr.app_config)
+
+    def _restore_app_config(self, cfg: Any) -> bool:
+        """Restore Tab 2 parameters saved inside a .sedpack project (older files have none)."""
+        if not isinstance(cfg, dict):
+            return False
+        restored = False
+        for key in ("setup", "grains", "fluid", "timeline"):
+            if key in cfg and cfg[key] is not None:
+                self.config[key] = copy.deepcopy(cfg[key])
+                restored = True
+        pid = cfg.get("preset_id")
+        if isinstance(pid, str) and pid:
+            self.config["preset_id"] = pid
+            self.preset_id = pid
+            restored = True
+        return restored
 
     def public_state(self) -> dict[str, Any]:
         run_summary = None

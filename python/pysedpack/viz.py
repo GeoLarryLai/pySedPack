@@ -150,7 +150,6 @@ def plot_virtual_thin_section(positions_m, radii_m=None, mat_ids=None, *, polyhe
             slice_thickness_m=slice_thickness_m)
         if bent_plates is not None and len(bent_plates.get("mat_ids", [])) > 0:
             from matplotlib.patches import Polygon as MplPolygon
-            from .deformation import slice_bent_plate_2d
             bp_v = np.asarray(bent_plates["vertices_m"], dtype=np.float64) * _M2MM
             bp_m = np.asarray(bent_plates["mat_ids"], dtype=np.int32)
             ax_idx = _AXES[slice_axis]

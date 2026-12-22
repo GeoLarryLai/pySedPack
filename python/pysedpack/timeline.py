@@ -19,8 +19,6 @@ import numpy as np
 
 from .clumps import build_clump_template, make_ductile_lithic_clump
 from .deformation import (
-    BENT_PLATE_FACES,
-    BENT_PLATE_SEG_EDGES,
     VERTS_PER_BENT_PLATE,
     BentPlateSpec,
     FlatteningTracker,
@@ -582,6 +580,7 @@ def run_timeline(
     snapshot_path: Optional[str | Path] = None,
     progress_cb: Optional[Callable[[int, int, int, int, str], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
+    app_config: Optional[dict[str, Any]] = None,
 ) -> SimulationRun:
     """Execute a multi-track TimelineConfig on sim, with honest physics time and continuous drop."""
     timeline.validate()
@@ -1281,6 +1280,7 @@ def run_timeline(
             radii=(rad_m_final / units.l0_m).tolist(),
             mat_ids=[int(m) for m in mat_arr_final],
             container=sim.container.to_dict(),
+            app_config=app_config,
         )
         with SedpackWriter(snap_path, header) as writer:
             for fr in recorded_frames:

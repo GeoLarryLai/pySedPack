@@ -47,12 +47,6 @@ const HELP_ITEMS = {
   ],
 };
 
-const PRESET_ICONS = {
-  mature_quartz: '<svg viewBox="0 0 36 36"><circle cx="11" cy="24" r="4.5"/><circle cx="21" cy="25" r="4"/><circle cx="16" cy="16" r="4.2"/><circle cx="25" cy="16" r="3.6"/><path d="M5 30h26"/></svg>',
-  mica_still: '<svg viewBox="0 0 36 36"><circle cx="10" cy="24" r="4"/><rect x="16" y="21" width="13" height="3.2" rx="1.5"/><circle cx="22" cy="14" r="3.8"/><rect x="6" y="13" width="11" height="3" rx="1.5" transform="rotate(-12 11 14)"/><path d="M5 30h26"/></svg>',
-  mica_flowing: '<svg viewBox="0 0 36 36"><path d="M5 9c4-2 8 2 12 0s8 2 12 0"/><path d="M25 6l4 3-4 3"/><circle cx="12" cy="23" r="4"/><rect x="18" y="20" width="12" height="3" rx="1.5" transform="rotate(14 24 21)"/><path d="M5 30h26"/></svg>',
-};
-
 let ST = null;
 let curStep = 0;
 let selectedTrack = "settling";
@@ -283,6 +277,7 @@ function goStep(idx) {
   const expModal = $("exportModal");
   if (expModal && idx !== 4) expModal.hidden = true;
   curStep = idx;
+  document.body.classList.toggle("welcome-mode", idx === 0);
   STEPS.forEach((s, i) => {
     $(s.view).hidden = i !== idx;
   });
@@ -304,34 +299,50 @@ function renderCurrentView() {
   }
 }
 
-/* ---------- Tab 1: Setup ---------- */
+/* ---------- Tab 1: Setup (minimalist entrance) ---------- */
+let loadedProjectInfo = null;
+
 function renderSetupView() {
-  const host = $("presetCards");
+  const gpu = ST.capabilities?.gpu;
+  $("gpuStatus").textContent = gpu && gpu.available ? `● GPU: ${gpu.name || "wgpu"}` : "● CPU Rayon backend";
+  const box = $("loadedProject");
+  if (loadedProjectInfo && hasRun()) {
+    box.hidden = false;
+    $("loadedProjectText").textContent = `Loaded ${loadedProjectInfo.name} · ${ST.run.n_frames} frames`;
+  } else {
+    box.hidden = true;
+  }
+  $("helpBar").textContent = "Start a new simulation or open a saved project.";
+}
+
+/* ---------- Tab 2: Grains & Fluid ---------- */
+function renderPresetStrip() {
+  const host = $("presetButtons");
   host.innerHTML = "";
+  const cur = ST.config.preset_id;
   for (const p of ST.presets) {
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = "preset-card" + (ST.config.preset_id === p.id ? " on" : "");
-    btn.innerHTML = `${PRESET_ICONS[p.id] || ""}<b>${p.name}</b><span>${p.subtitle}</span>`;
+    btn.dataset.preset = p.id;
+    btn.className = cur === p.id ? "on" : "";
+    btn.textContent = p.name;
+    btn.title = p.subtitle || p.name;
     btn.onclick = async () => {
       if (busy) return;
       ST = await api("POST", "/api/preset/" + p.id);
       player.meta = null;
+      loadedProjectInfo = null;
       updateTopBar();
       renderRail();
-      renderSetupView();
+      renderGrainsView();
       renderSidePanel();
-      toast(`Loaded preset: ${p.name}`);
     };
     host.appendChild(btn);
   }
-  const gpu = ST.capabilities?.gpu;
-  $("gpuStatus").textContent = gpu && gpu.available ? `● GPU: ${gpu.name || "wgpu"}` : "● CPU Rayon backend";
-  $("helpBar").textContent = "Pick a preset or configure container and solver settings on the right.";
 }
 
-/* ---------- Tab 2: Grains & Fluid ---------- */
 function renderGrainsView() {
+  renderPresetStrip();
   const tb = $("grainsTbody");
   tb.innerHTML = "";
   const grains = ST.config.grains;
@@ -515,20 +526,10 @@ function renderAnalysisView() {
   $("helpBar").textContent = "Inspect thin section, poro-perm estimates, and export files from the right panel.";
 }
 
-/* ---------- Right Side Panel (Single Primary CTA at Top) ---------- */
-function renderSidePanel() {
-  if (!ST) return;
-  const titleEl = $("stepTitle");
-  const mainBtn = $("mainBtn");
-  const body = $("stepBody");
-  body.innerHTML = "";
-
-  if (curStep === 0) {
-    const s = ST.config.setup;
-    titleEl.textContent = "1 · Setup";
-    mainBtn.textContent = "Continue to Grains & Fluid";
-    mainBtn.onclick = () => goStep(1);
-    body.innerHTML = `
+/* Container & solver controls (shown at the top of the Tab 2 side panel) */
+function setupControlsHtml() {
+  const s = ST.config.setup;
+  return `
       <h3>Container</h3>
       <div class="row"><label>Shape</label><select id="sShape"><option value="box" ${s.container_shape==="box"?"selected":""}>Box</option><option value="cylinder" ${s.container_shape==="cylinder"?"selected":""}>Cylinder</option></select></div>
       <div class="row"><label>Dimension</label><select id="sMode"><option value="3d" ${s.mode==="3d"?"selected":""}>3D</option><option value="2d" ${s.mode==="2d"?"selected":""}>2D</option></select></div>
@@ -544,34 +545,51 @@ function renderSidePanel() {
       <div class="row"><label>Seed</label><input id="sSeed" type="number" step="1" value="${s.seed}"></div>
       <div class="row"><label>Backend</label><select id="sBack">${["auto","gpu","cpu"].map((b)=>`<option value="${b}" ${s.backend===b?"selected":""}>${b}</option>`).join("")}</select></div>
       <div class="row"><label>Precision</label><select id="sPrec">${["f32","f64"].map((p)=>`<option value="${p}" ${s.precision===p?"selected":""}>${p}</option>`).join("")}</select></div>
-    `;
-    const bind = (id, key, num = false) => {
-      const el = $(id);
-      if (!el) return;
-      el.onchange = async () => {
-        s[key] = num ? Number(el.value) : el.value;
-        await pushConfig(`Set ${key}`);
-        renderSidePanel();
-      };
+  `;
+}
+
+function bindSetupControls() {
+  const s = ST.config.setup;
+  const bind = (id, key, num = false) => {
+    const el = $(id);
+    if (!el) return;
+    el.onchange = async () => {
+      s[key] = num ? Number(el.value) : el.value;
+      await pushConfig(`Set ${key}`);
+      renderSidePanel();
+      if (curStep === 1) renderGrainsView();
     };
-    bind("sShape", "container_shape");
-    bind("sMode", "mode");
-    bind("sW", "width_mm", true);
-    bind("sD", "depth_mm", true);
-    bind("sRad", "radius_mm", true);
-    bind("sH", "height_mm", true);
-    bind("sLat", "lateral");
-    bind("sN", "n_grains", true);
-    bind("sSeed", "seed", true);
-    bind("sBack", "backend");
-    bind("sPrec", "precision");
+  };
+  bind("sShape", "container_shape");
+  bind("sMode", "mode");
+  bind("sW", "width_mm", true);
+  bind("sD", "depth_mm", true);
+  bind("sRad", "radius_mm", true);
+  bind("sH", "height_mm", true);
+  bind("sLat", "lateral");
+  bind("sN", "n_grains", true);
+  bind("sSeed", "seed", true);
+  bind("sBack", "backend");
+  bind("sPrec", "precision");
+}
+
+/* ---------- Right Side Panel (Single Primary CTA at Top) ---------- */
+function renderSidePanel() {
+  if (!ST) return;
+  const titleEl = $("stepTitle");
+  const mainBtn = $("mainBtn");
+  const body = $("stepBody");
+  body.innerHTML = "";
+
+  if (curStep === 0) {
+    titleEl.textContent = "1 · Setup";
   } else if (curStep === 1) {
     const fl = ST.config.fluid;
     const st = ST.config.timeline.settling;
     titleEl.textContent = "2 · Grains & Fluid";
     mainBtn.textContent = "Continue to Simulate";
     mainBtn.onclick = () => goStep(2);
-    body.innerHTML = `
+    body.innerHTML = setupControlsHtml() + `
       <h3>Deposition Distribution</h3>
       <div class="row"><label>Grading <button type="button" class="qbtn" data-help="distribution">?</button></label>
         <select id="gDist">
@@ -598,6 +616,7 @@ function renderSidePanel() {
         <input id="fTemp" type="number" step="5" min="0" max="200" value="${fl.temperature_c ?? 20}" title="Ambient temperature (20 °C baseline)">
       </div>
     `;
+    bindSetupControls();
     $("gDist").onchange = async (e) => {
       st.distribution_mode = e.target.value;
       await pushConfig("Set distribution mode");
@@ -1036,21 +1055,45 @@ $("quitBtn").onclick = async () => {
 
 $("saveJsonBtn").onclick = () => { window.location.href = "/api/export/config"; };
 
-$("importFileIn").onchange = async (e) => {
-  const f = e.target.files?.[0];
+$("startNewBtn").onclick = () => {
+  if (busy) return;
+  loadedProjectInfo = null;
+  goStep(1);
+};
+$("loadedEditBtn").onclick = () => goStep(1);
+$("loadedThinBtn").onclick = () => goStep(3);
+$("loadedVisualBtn").onclick = () => goStep(4);
+
+async function importProjectFile(f, inputEl) {
   if (!f) return;
   const fd = new FormData();
   fd.append("file", f);
   const res = await fetch("/api/import", { method: "POST", body: fd });
-  if (!res.ok) { toast("Import failed", true); return; }
+  if (inputEl) inputEl.value = "";
+  if (!res.ok) {
+    let msg = "Import failed";
+    try { msg = (await res.json()).detail || msg; } catch (_) {}
+    toast(msg, true);
+    return;
+  }
   ST = await res.json();
+  const info = ST.imported || {};
+  delete ST.imported;
   player.meta = null;
   updateTopBar();
-  renderRail();
-  renderCurrentView();
-  renderSidePanel();
-  toast(`Loaded ${f.name}`);
-};
+  if (info.kind === "sedpack" && hasRun()) {
+    loadedProjectInfo = { name: f.name };
+    goStep(0);
+    toast(`Loaded ${f.name}`);
+  } else {
+    loadedProjectInfo = null;
+    goStep(1);
+    toast(`Loaded ${f.name}`);
+  }
+}
+
+$("importFileIn").onchange = (e) => importProjectFile(e.target.files?.[0], e.target);
+$("importParamsIn").onchange = (e) => importProjectFile(e.target.files?.[0], e.target);
 
 $("addGrainBtn").onclick = async () => {
   ST.config.grains.push({

@@ -10,7 +10,7 @@
   <link rel="stylesheet" href="/static/app.css">
   <script type="importmap">{"imports":{"three":"/static/vendor/three.module.min.js"}}</script>
 </head>
-<body>
+<body class="welcome-mode">
 <header id="top">
   <span class="brand" title="pySedPack">
     <img src="/static/logo.png" alt="pySedPack" width="28" height="33">
@@ -30,31 +30,38 @@
 </nav>
 
 <main id="main">
-  <!-- Tab 1: Setup -->
+  <!-- Tab 1: Setup (minimalist entrance) -->
   <section id="viewSetup" class="tab-view">
-    <div class="view-pad">
-      <div class="hero-row">
-        <img src="/static/logo.png" alt="pySedPack" width="64" height="75">
-        <div>
-          <h1>pySedPack</h1>
-          <p class="sub">Sediment deposition, compaction, thin-section and poro-perm simulation.</p>
-        </div>
-      </div>
-      <h3>Presets</h3>
-      <div id="presetCards" class="preset-grid"></div>
-      <h3>Project File</h3>
-      <div class="file-row">
-        <label class="btn-like" for="importFileIn">Open JSON or .sedpack</label>
+    <div class="welcome">
+      <img class="welcome-logo" src="/static/logo.png" alt="pySedPack" width="120" height="140">
+      <h1>pySedPack</h1>
+      <p class="sub">Sediment deposition, compaction, thin-section and poro-perm simulation.</p>
+      <div class="welcome-actions">
+        <button id="startNewBtn" type="button" class="welcome-primary">Start New Simulation</button>
+        <label class="btn-like welcome-secondary" for="importFileIn">Open Project (.sedpack / .json)</label>
         <input id="importFileIn" type="file" accept=".json,.sedpack" hidden>
-        <button id="saveJsonBtn" type="button">Save setup JSON</button>
-        <span id="gpuStatus" class="status-chip"></span>
       </div>
+      <div id="loadedProject" class="loaded-project" hidden>
+        <span id="loadedProjectText" class="status-chip ok"></span>
+        <button id="loadedEditBtn" type="button">Edit Parameters</button>
+        <button id="loadedThinBtn" type="button">Thin Section</button>
+        <button id="loadedVisualBtn" type="button">Visual</button>
+      </div>
+      <span id="gpuStatus" class="status-chip welcome-backend"></span>
     </div>
   </section>
 
   <!-- Tab 2: Grains & Fluid -->
   <section id="viewGrains" class="tab-view" hidden>
     <div class="view-pad">
+      <div class="preset-strip" id="presetStrip">
+        <span class="preset-strip-label">Experiment Presets</span>
+        <div id="presetButtons" class="preset-seg" role="group" aria-label="Experiment presets"></div>
+        <span class="preset-strip-spacer"></span>
+        <label class="btn-like btn-sm" for="importParamsIn" title="Load a .json parameter setup">Load .json</label>
+        <input id="importParamsIn" type="file" accept=".json" hidden>
+        <button id="saveJsonBtn" type="button" class="btn-sm" title="Save current parameters as .json">Save .json</button>
+      </div>
       <div class="sec-head">
         <h3>Grain Populations</h3>
         <button id="addGrainBtn" type="button">+ Add population</button>
@@ -229,7 +236,7 @@
 </footer>
 
 <footer class="app-credits" aria-label="Project credits and license">
-  <span>Project by Larry Syu-Heng Lai, PhD.</span>
+  <span class="credit-author"><img class="credit-avatar" src="/static/author_avatar.png" alt="Larry Syu-Heng Lai" width="16" height="16">Project by Larry Syu-Heng Lai, PhD.</span>
   <span>AGPL-3.0 or later license</span>
 </footer>
 
