@@ -187,6 +187,7 @@ fn set_fluid_on<R: Real>(
     drag_c2: f64,
     hindered_exponent: f64,
 ) {
+    e.fluid_field = None;
     e.world.fluid = FluidParams {
         enabled,
         density: R::from_f64(density),
@@ -945,6 +946,19 @@ impl PyEngine {
         Ok(())
     }
 
+    /// Update the stress-servo target without moving the platen (smooth compaction ramp).
+    fn set_platen_target_stress(&mut self, target_stress: f64) -> PyResult<()> {
+        require_finite("target_stress", target_stress)?;
+        with_engine_mut!(self, e => {
+            if let Some(p) = e.compaction_platen.as_mut() {
+                if let PlatenMode::StressServo { target_stress: t, .. } = &mut p.mode {
+                    *t = target_stress;
+                }
+            }
+        });
+        Ok(())
+    }
+
     fn clear_compaction_platen(&mut self) {
         with_engine_mut!(self, e => e.compaction_platen = None)
     }
@@ -1422,6 +1436,10 @@ impl PyEngine {
         })
     }
 
+    fn set_bond_plasticity(&mut self, enabled: bool) {
+        with_engine_mut!(self, e => { e.bonds.plasticity_enabled = enabled; });
+    }
+
     fn n_polyhedra(&self) -> usize {
         with_engine!(self, e => e.polyhedra.len())
     }
@@ -1546,7 +1564,7 @@ impl PyEngine {
 
     fn critical_dt(&self) -> f64 {
         with_engine!(self, e => {
-            let mut dt = e.world.critical_dt_f64();
+            let mut dt = e.world.critical_dt_f64().min(e.bonds.critical_dt_f64(&e.world));
             let s = e.world.stiffness_scale.to_f64().max(1e-12);
             for b in &e.polyhedra.bodies {
                 if !b.active {

@@ -31,7 +31,12 @@ from .specs import effective_yield_mpa
 from .simulation import Simulation, SimulationRun, polyhedra_geometry_m
 from .snapshot import SedpackWriter, StaticHeader
 from .specs import Container, DepositConfig, FrameSummary
-from .units import ferguson_church_terminal_velocity
+from .poroperm import kozeny_carman_from_sv
+from .units import ferguson_church_terminal_velocity, perm_m2_to_md
+
+
+# Fraction of the target platen stress applied at the start of Compaction (smooth ramp)
+COMPACTION_RAMP_START = 0.04
 
 
 class TimelineCancelled(Exception):
@@ -182,6 +187,8 @@ class TimelineSegment:
             return "compaction"
         if self.vibration:
             return "vibration"
+        if not self.settling and not self.flow:
+            return "rest"
         return "settling"
 
     @property
@@ -208,7 +215,7 @@ class TimelineSegment:
             names.append("Vibration")
         if self.compaction:
             names.append("Compaction")
-        return " + ".join(names) if names else "Coast"
+        return " + ".join(names) if names else "Rest"
 
 
 def build_segments(tl: TimelineConfig) -> list[TimelineSegment]:
@@ -346,26 +353,47 @@ def _compute_bed_metrics(
     return phi, bed_h_mm
 
 
+def _kozeny_carman_permeability_md(
+    porosity: float,
+    d50_m: float,
+    c_kc: float = 5.0,
+) -> float:
+    """Analytical Kozeny-Carman permeability in mD from bed porosity and median grain size d50_m.
+
+    Uses specific surface area S_v = 6 * (1 - phi) / d50_m and kozeny_carman_from_sv(phi, S_v, c_kc=5.0).
+    Returns NaN for unconsolidated / undefined porosity or non-positive d50_m.
+    """
+    if not math.isfinite(porosity) or porosity <= 0.0 or porosity >= 0.99 or d50_m <= 0.0:
+        return float("nan")
+    sv_m_inv = 6.0 * (1.0 - porosity) / d50_m
+    k_m2 = kozeny_carman_from_sv(porosity, sv_m_inv, c_kc=c_kc)
+    if k_m2 <= 0.0 or not math.isfinite(k_m2):
+        return float("nan")
+    return float(perm_m2_to_md(k_m2))
+
 def _smooth_compaction_stress(frames: list[dict[str, Any]]) -> None:
-    """Apply centered rolling-mean smoothing to compaction stress_mpa to eliminate contact spikes."""
+    """Apply centered rolling-mean smoothing to compaction stress curves to eliminate contact spikes."""
     comp_idx = [i for i, fr in enumerate(frames) if fr.get("stage") == "compaction"]
     if len(comp_idx) < 3:
         return
-    raw = np.array([max(0.0, float(frames[i].get("stress_mpa", 0.0))) for i in comp_idx], dtype=np.float64)
-    # Replace transient zero-contact drops inside active compaction with neighbor interpolation
-    for k in range(1, len(raw) - 1):
-        if raw[k] < 0.15 * min(raw[k - 1], raw[k + 1]) and min(raw[k - 1], raw[k + 1]) > 0.05:
-            raw[k] = 0.5 * (raw[k - 1] + raw[k + 1])
-    # Centered 5-point triangular smoothing
     win = np.array([1.0, 2.0, 3.0, 2.0, 1.0], dtype=np.float64)
-    smoothed = np.empty_like(raw)
-    for k in range(len(raw)):
-        lo = max(0, k - 2)
-        hi = min(len(raw), k + 3)
-        w = win[(lo - (k - 2)):(hi - (k - 2))]
-        smoothed[k] = float(np.dot(raw[lo:hi], w) / np.sum(w))
-    for k, fi in enumerate(comp_idx):
-        frames[fi]["stress_mpa"] = float(smoothed[k])
+    for key in ("stress_mpa", "stress_x_mpa", "stress_y_mpa", "stress_z_mpa"):
+        if not any(key in frames[i] for i in comp_idx):
+            continue
+        raw = np.array([max(0.0, float(frames[i].get(key, 0.0))) for i in comp_idx], dtype=np.float64)
+        # Replace transient zero-contact drops inside active compaction with neighbor interpolation
+        for k in range(1, len(raw) - 1):
+            if raw[k] < 0.15 * min(raw[k - 1], raw[k + 1]) and min(raw[k - 1], raw[k + 1]) > 0.05:
+                raw[k] = 0.5 * (raw[k - 1] + raw[k + 1])
+        # Centered 5-point triangular smoothing
+        smoothed = np.empty_like(raw)
+        for k in range(len(raw)):
+            lo = max(0, k - 2)
+            hi = min(len(raw), k + 3)
+            w = win[(lo - (k - 2)):(hi - (k - 2))]
+            smoothed[k] = float(np.dot(raw[lo:hi], w) / np.sum(w))
+        for k, fi in enumerate(comp_idx):
+            frames[fi][key] = float(smoothed[k])
 
 
 def _spawn_grain(
@@ -412,19 +440,19 @@ def _spawn_grain(
             if not soften_settling
             else g.youngs_gpa / sim.grains[0].youngs_gpa
         )
-        kn_dim = max(0.55 * e_mat_dim / max(r_dim, 1e-12), 1e-6)
+        kn_dim = max(0.45 * e_mat_dim / max(r_dim, 1e-12), 1e-6)
         eng.add_bonded_cluster(
             sphere_indices=sub_ids,
             cluster_id=int(idx),
             normal_stiffness=kn_dim,
             shear_stiffness=0.45 * kn_dim,
-            radius_multiplier=0.80,
+            radius_multiplier=0.84,
             tensile_strength=6.0 * yield_dim,
             shear_strength=6.0 * yield_dim,
-            yield_moment_stress=2.5 * yield_dim,
-            damping_ratio=0.18,
+            yield_moment_stress=4.2 * yield_dim,
+            damping_ratio=0.26,
             breakable=False,
-            max_dist_factor=1.08,
+            max_dist_factor=0.96,
         )
         bent_specs.append(
             BentPlateSpec(
@@ -439,6 +467,7 @@ def _spawn_grain(
                 flatten=bool(g.deform_flatten),
                 yield_mpa=y_mpa,
                 solid_vol_m3=float(info["solid_vol_m3"]),
+                sub_radius_m=float(info["sub_radius_m"]),
             )
         )
     elif g.shape == "polyhedron":
@@ -568,6 +597,8 @@ def run_timeline(
     )
 
     eng, units = sim._build_engine(dep.soften_settling, dep.target_overlap_ratio, dep.max_soften_factor)
+    if dep.soften_settling and hasattr(eng, "set_bond_plasticity"):
+        eng.set_bond_plasticity(False)
     rng = np.random.default_rng(sim.seed)
 
     is_2d = sim.container.mode == "2d"
@@ -681,7 +712,7 @@ def run_timeline(
         w_m=sim.container.width_mm * 1e-3,
         d_m=sim.container.depth_mm * 1e-3,
         h_m=sim.container.height_mm * 1e-3,
-        periodic=(sim.container.lateral == "periodic"),
+        periodic=sim.container.lateral,
     )
     released_grains = 0
 
@@ -788,7 +819,7 @@ def run_timeline(
     crit_dt = eng.critical_dt()
     if not math.isfinite(crit_dt) or crit_dt <= 0.0:
         raise ValueError(f"Invalid critical_dt={crit_dt}")
-    dt = 0.15 * crit_dt
+    dt = (0.22 if bent_specs else 0.15) * crit_dt
 
     g_dim = units.to_dim_accel_m_s2(sim.gravity_m_s2)
     g_base = (0.0, -g_dim, 0.0) if is_2d else (0.0, 0.0, -g_dim)
@@ -837,6 +868,9 @@ def run_timeline(
     eff_stiff_scale = 1.0
     prev_poly_centers: Optional[np.ndarray] = None
     prev_poly_time_s: float = 0.0
+    # Instantaneous applied shaking acceleration in g: [x, z]. Zero outside Vibration.
+    vib_accel_g = [0.0, 0.0]
+    pack_d50_m = float(np.median(ordered_d_um)) * 1e-6 if len(ordered_d_um) > 0 else 2.5e-4
 
     def _record_frame(stage_name: str, active_tracks: list[str], *, override_t_s: Optional[float] = None) -> None:
         nonlocal prev_poly_centers, prev_poly_time_s
@@ -906,6 +940,21 @@ def run_timeline(
         status = eng.platen_status()
         platen_z_m = float(status[0]) * units.l0_m if status is not None else None
         stress_mpa = float(units.from_dim_stress_mpa(status[2])) if status is not None else 0.0
+        if hasattr(eng, "contact_stress_tensor"):
+            txx, tyy, tzz, txz, tyz, txy = eng.contact_stress_tensor()
+            stress_x_mpa = float(units.from_dim_stress_mpa(txx))
+            stress_y_mpa = float(units.from_dim_stress_mpa(tyy))
+            stress_z_mpa = float(units.from_dim_stress_mpa(tzz))
+            shear_xz_mpa = float(units.from_dim_stress_mpa(txz))
+            shear_yz_mpa = float(units.from_dim_stress_mpa(tyz))
+            shear_xy_mpa = float(units.from_dim_stress_mpa(txy))
+        else:
+            stress_x_mpa = 0.0
+            stress_y_mpa = 0.0
+            stress_z_mpa = stress_mpa
+            shear_xz_mpa = 0.0
+            shear_yz_mpa = 0.0
+            shear_xy_mpa = 0.0
 
         # Mode 2: Contact-imprinted vertex flattening on ductile polyhedra
         mean_flat_ratio = 0.0
@@ -937,10 +986,12 @@ def run_timeline(
             rigid_r = np.asarray(poly_geo["eq_radii_m"], dtype=np.float64) if poly_geo is not None else np.zeros(0)
             w_m_c = sim.container.width_mm * 1e-3
             d_m_c = sim.container.depth_mm * 1e-3
-            per_c = sim.container.lateral == "periodic"
+            per_c = sim.container.lateral
             for bi, sp in enumerate(bent_specs):
                 nodes = pos_m[sp.sphere_ids].astype(np.float64)
-                verts_b, ang_deg = reconstruct_bent_plate_mesh(nodes, sp, w_m=w_m_c, d_m=d_m_c, periodic=per_c)
+                verts_b, ang_deg = reconstruct_bent_plate_mesh(
+                    nodes, sp, w_m=w_m_c, d_m=d_m_c, periodic=per_c, platen_z_m=platen_z_m
+                )
                 if sp.flatten:
                     verts_b, fr_b = flattener.deform_bent_plate_vertices(
                         verts_b, sp, rigid_c, rigid_r, stress_mpa, platen_z_m
@@ -981,8 +1032,17 @@ def run_timeline(
             "active": act_arr,
             "quats": quats_arr,
             "porosity": bed_phi,
+            "permeability_md": float("nan") if is_2d else _kozeny_carman_permeability_md(bed_phi, pack_d50_m),
             "platen_z_m": platen_z_m,
             "stress_mpa": stress_mpa,
+            "stress_x_mpa": stress_x_mpa,
+            "stress_y_mpa": stress_y_mpa,
+            "stress_z_mpa": stress_z_mpa,
+            "shear_xz_mpa": shear_xz_mpa,
+            "shear_yz_mpa": shear_yz_mpa,
+            "shear_xy_mpa": shear_xy_mpa,
+            "accel_x_g": float(vib_accel_g[0]),
+            "accel_z_g": float(vib_accel_g[1]),
             "bed_height_mm": bed_h_mm,
         }
         if poly_geo is not None:
@@ -1003,8 +1063,8 @@ def run_timeline(
     )
 
     settling_dur = max(st.t_end - st.t_start, 1e-6)
-    # Release all grains across the first 60% of the settling window so late grains still settle onto the bed
-    release_window = 0.50 * settling_dur
+    # Release all grains across the first 40% of the settling window so late grains still settle onto the bed
+    release_window = 0.30 * settling_dur
     release_rate = st.release_rate_per_s if st.release_rate_per_s is not None else (sim.n_grains / release_window)
 
     for seg_idx, seg in enumerate(segments, start=1):
@@ -1019,11 +1079,13 @@ def run_timeline(
                 g0 = sim.grains[0]
                 target_scale = max(units.to_dim_stress_gpa(g0.youngs_gpa), 1.0)
                 if target_scale > 1.0:
-                    c_fac = 0.08 if bent_specs else 0.15
+                    c_fac = 0.12 if bent_specs else 0.15
                     ramp_dt = c_fac * eng.critical_dt() / math.sqrt(target_scale)
                     eng.ramp_stiffness(target_scale, timeline.compaction.ramp_steps, ramp_dt, 0.50)
                     dt = c_fac * eng.critical_dt()
                     eff_stiff_scale = target_scale
+            if hasattr(eng, "set_bond_plasticity"):
+                eng.set_bond_plasticity(True)
 
             # Compute z_top from the combined settled bed (one entry per grain, excluding mid-air stragglers)
             ax_v = 1 if is_2d else 2
@@ -1066,18 +1128,19 @@ def run_timeline(
             point = (0.5 * w_dim, z_top, 0.5 * h_dim) if is_2d else (0.5 * w_dim, 0.5 * d_dim, z_top)
             target_dim = units.to_dim_stress_mpa(max(timeline.compaction.target_stress_mpa, 0.01))
             # Explicit discrete servo stability: k_top * gain * dt << 1
-            gain_coeff = 2.6 if bent_specs else 2.0
+            gain_coeff = 3.2 if bent_specs else 2.0
             servo_gain = gain_coeff / max(eff_stiff_scale * dt, 1e-6)
-            servo_max_vel = (0.024 if bent_specs else 0.020) * math.sqrt(eff_stiff_scale)
+            servo_max_vel = (0.016 if bent_specs else 0.020) * math.sqrt(eff_stiff_scale)
             eng.set_compaction_platen(
                 normal=normal,
                 point=point,
                 area=platen_area_dim,
                 mode="stress_servo",
-                target_stress=target_dim,
+                # Start the smooth stress ramp low; each chunk raises the target progressively
+                target_stress=target_dim * COMPACTION_RAMP_START,
                 gain=servo_gain,
                 max_vel=servo_max_vel,
-                max_inertial_number=0.16 if bent_specs else 0.12,
+                max_inertial_number=0.10 if bent_specs else 0.12,
             )
         elif not seg.compaction and compaction_initialized:
             eng.clear_compaction_platen()
@@ -1089,7 +1152,7 @@ def run_timeline(
 
         if seg.compaction:
             # Quasi-static compaction at full elastic modulus (tiny elastic dt); run a clean servo step budget
-            comp_cap = min(timeline.max_steps_per_stage, 6800 if bent_specs else 4200)
+            comp_cap = min(timeline.max_steps_per_stage, 14000 if bent_specs else 6300)
             seg_steps = max(seg_frames * 8, min(phys_steps, comp_cap))
         else:
             # Run FULL real physical steps for Settling, Fluid Flow, and Vibration
@@ -1108,6 +1171,14 @@ def run_timeline(
                     raise TimelineCancelled("Simulation cancelled")
 
                 step_c = min(chunk_steps, seg_steps - done_steps)
+
+                if seg.compaction and hasattr(eng, "set_platen_target_stress"):
+                    # Smooth progressive pressing: ramp platen target stress across the window,
+                    # reaching the full target at 85% so the last ~15% holds at full stress.
+                    frac = min(1.0, (done_steps + step_c) / max(seg_steps, 1))
+                    prog = min(1.0, frac / 0.85)
+                    ramp = COMPACTION_RAMP_START + (1.0 - COMPACTION_RAMP_START) * (prog ** 1.35)
+                    eng.set_platen_target_stress(target_dim * ramp)
 
                 # Sub-step inside the frame chunk for smooth continuous grain drop & vibration wave fidelity
                 sub_limit = 120 if (seg.settling and dep.release_mode == "continuous" and released_grains < sim.n_grains) else (
@@ -1139,6 +1210,10 @@ def run_timeline(
                             ax = 0.7 * amp_dim * s1
                             ay = 0.7 * amp_dim * s2
                             az = 0.0 if is_2d else (0.7 * amp_dim * s1)
+                        g0 = sim.gravity_m_s2 if sim.gravity_m_s2 > 0 else 9.81
+                        a_vert = ay if is_2d else az
+                        vib_accel_g[0] = float(units.from_dim_accel_m_s2(ax) / g0)
+                        vib_accel_g[1] = float(units.from_dim_accel_m_s2(a_vert) / g0)
                         eng.set_gravity(g_base[0] + ax, g_base[1] + ay, g_base[2] + az)
 
                     eng.step_n(sub, dt)
@@ -1177,6 +1252,8 @@ def run_timeline(
                     _record_frame(seg.primary_stage, seg.active_tracks)
         finally:
             if seg.vibration:
+                vib_accel_g[0] = 0.0
+                vib_accel_g[1] = 0.0
                 eng.set_gravity(g_base[0], g_base[1], g_base[2])
 
     # Smooth compaction stress series across recorded frames & history

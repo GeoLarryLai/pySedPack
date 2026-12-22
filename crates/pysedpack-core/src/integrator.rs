@@ -139,18 +139,9 @@ impl<R: Real> SimEngine<R> {
             let world_ref = &self.world;
             self.pair_scratch.clear();
             let sphere_to_clump = &self.clumps.sphere_to_clump;
-            // Contacts are skipped only for intact bonds while Tier-B bonding is active.
-            let bonded_pairs: std::collections::HashSet<(usize, usize)> =
-                if self.bonds.mode == crate::bonds::DuctileMode::Bonded {
-                    self.bonds
-                        .bonds
-                        .iter()
-                        .filter(|b| b.intact)
-                        .map(|b| (b.i.min(b.j), b.i.max(b.j)))
-                        .collect()
-                } else {
-                    std::collections::HashSet::new()
-                };
+            // Contacts are skipped only for intact bonds while Tier-B bonding is active (O(1) cached lookup).
+            let bonded_pairs = &self.bonds.bonded_pairs;
+            let use_bonds = self.bonds.mode == crate::bonds::DuctileMode::Bonded && !bonded_pairs.is_empty();
             self.pairs
                 .par_iter()
                 .zip(self.history.par_iter_mut())
@@ -160,7 +151,7 @@ impl<R: Real> SimEngine<R> {
                     if ci.is_some() && ci == cj {
                         return PairForceOutput::default();
                     }
-                    if !bonded_pairs.is_empty()
+                    if use_bonds
                         && bonded_pairs.contains(&((pair.i as usize).min(pair.j as usize), (pair.i as usize).max(pair.j as usize)))
                     {
                         return PairForceOutput::default();
@@ -270,7 +261,7 @@ impl<R: Real> SimEngine<R> {
                     let mut d = R::TWO * r;
                     if !self.bonds.bonds.is_empty() && self.bonds.mode == crate::bonds::DuctileMode::Bonded {
                         // Bonded cluster sub-spheres settle at the cluster's hydrodynamic equivalent diameter
-                        d = d * R::from_f64(3.0);
+                        d = d * R::from_f64(2.4);
                     }
                     let vol = four_thirds_pi * r * r * r;
 
@@ -334,7 +325,7 @@ impl<R: Real> SimEngine<R> {
         if let Some(ref ff) = self.fluid_field {
             if ff.enabled {
                 let phi = self.compute_porosity().clamp(0.2, 1.0);
-                let dm = if !self.bonds.bonds.is_empty() && self.bonds.mode == crate::bonds::DuctileMode::Bonded { 3.0 } else { 1.0 };
+                let dm = if !self.bonds.bonds.is_empty() && self.bonds.mode == crate::bonds::DuctileMode::Bonded { 2.4 } else { 1.0 };
                 ff.apply_fluid_forces_with_drag_mult(&mut self.world, phi, dm);
             }
         }
@@ -645,6 +636,7 @@ impl<R: Real> SimEngine<R> {
     }
 
     pub fn ramp_stiffness(&mut self, target_scale: R, n_steps: usize, dt: R, vel_damping: R) {
+        self.bonds.reset_loads();
         if n_steps == 0 {
             self.world.stiffness_scale = target_scale;
             return;
@@ -670,8 +662,14 @@ impl<R: Real> SimEngine<R> {
                 start_f64 + (target_f64 - start_f64) * smooth
             };
             self.world.stiffness_scale = R::from_f64(scale_f64);
+            let crit_now = self.world.critical_dt_f64().min(self.bonds.critical_dt_f64(&self.world));
+            let step_dt = if crit_now.is_finite() && crit_now > 0.0 {
+                R::from_f64((0.12 * crit_now).min(dt.to_f64() * 8.0))
+            } else {
+                dt
+            };
 
-            self.step_once(dt);
+            self.step_once(step_dt);
 
             if apply_damping {
                 let n = self.world.cell.len();

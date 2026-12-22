@@ -17,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from ..timeline import run_timeline
 from .jobs import Job, JobRunner
 from .state import AppState, _clean_float
-from .video_export import VideoExportOptions, render_video_export
+from .video_export import VideoExportOptions, render_figure_frame, render_video_export
 
 STATIC_DIR = Path(__file__).parent / "static"
 
@@ -219,6 +219,7 @@ def register_routes(app: FastAPI, state: AppState, runner: JobRunner) -> None:
     def thin_section_png(
         axis: str = Query("y"),
         pos_frac: float = Query(0.5, ge=0.05, le=0.95),
+        thickness_mm: float = Query(0.03, ge=0.0, le=1.0),
     ):
         if state.run is None:
             raise HTTPException(404, "Run a simulation first")
@@ -244,6 +245,7 @@ def register_routes(app: FastAPI, state: AppState, runner: JobRunner) -> None:
             slice_axis=axis,
             slice_pos_m=pos_m,
             grain_names=run.grain_names,
+            slice_thickness_m=float(thickness_mm) * 1e-3,
         )
         buf = io.BytesIO()
         fig.savefig(buf, format="png", dpi=140, bbox_inches="tight")
@@ -292,13 +294,120 @@ def register_routes(app: FastAPI, state: AppState, runner: JobRunner) -> None:
             raise HTTPException(404, "No recorded frames yet")
         buf = io.StringIO()
         w = csv.writer(buf)
-        w.writerow(["frame", "step", "timeline_t_s", "time_s", "stage", "porosity", "stress_mpa", "bed_height_mm", "platen_z_mm"])
+        w.writerow([
+            "frame", "step", "timeline_t_s", "time_s", "stage",
+            "porosity", "permeability_md", "bed_height_mm",
+            "accel_x_g", "accel_z_g",
+            "stress_mpa", "stress_x_mpa", "stress_y_mpa", "stress_z_mpa",
+            "platen_z_mm",
+        ])
         for i, f in enumerate(state.frames_meta["frames"]):
-            w.writerow([i, f["step"], f["timeline_t_s"], f["time_s"], f["stage"], f["porosity"], f["stress_mpa"], f["bed_height_mm"], f["platen_z_mm"]])
+            w.writerow([
+                i, f["step"], f["timeline_t_s"], f["time_s"], f["stage"],
+                f.get("porosity"), f.get("permeability_md"), f.get("bed_height_mm"),
+                f.get("accel_x_g", 0.0), f.get("accel_z_g", 0.0),
+                f.get("stress_mpa", 0.0), f.get("stress_x_mpa", 0.0), f.get("stress_y_mpa", 0.0), f.get("stress_z_mpa", f.get("stress_mpa", 0.0)),
+                f.get("platen_z_mm"),
+            ])
         return Response(
             content=buf.getvalue().encode("utf-8"),
             media_type="text/csv",
             headers={"Content-Disposition": 'attachment; filename="pysedpack_timeseries.csv"'},
+        )
+
+    def _figure_response(
+        frame_idx: int,
+        fmt: str,
+        dpi: int,
+        show_2d: bool,
+        show_plots: bool,
+        elev: float | None,
+        azim: float | None,
+        figure_title: str | None,
+        slice_axis: str,
+        slice_frac: float,
+        slice_thickness_mm: float,
+        theme: str,
+    ) -> Response:
+        if state.run is None or not getattr(state.run, "frames", None):
+            raise HTTPException(404, "Run a simulation first")
+        fmt = str(fmt or "png").lower()
+        if fmt not in ("png", "svg"):
+            raise HTTPException(400, "format must be 'png' or 'svg'")
+        dpi = int(max(50, min(600, int(dpi))))
+        try:
+            data = render_figure_frame(
+                state.run,
+                frame_idx,
+                fmt=fmt,
+                dpi=dpi,
+                show_2d=bool(show_2d),
+                show_plots=bool(show_plots),
+                elev=elev,
+                azim=azim,
+                figure_title=figure_title,
+                timeline_cfg=state.config.get("timeline"),
+                theme=theme,
+                slice_axis=slice_axis,
+                slice_frac=slice_frac,
+                slice_thickness_mm=slice_thickness_mm,
+            )
+        except ImportError as exc:
+            raise HTTPException(501, "Needs: pip install matplotlib") from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        n_frames = len(state.run.frames)
+        fi = max(0, min(n_frames - 1, int(frame_idx)))
+        media = "image/png" if fmt == "png" else "image/svg+xml"
+        return Response(
+            content=data,
+            media_type=media,
+            headers={
+                "Content-Disposition": f'attachment; filename="pysedpack_frame_{fi + 1:04d}.{fmt}"',
+                "Cache-Control": "no-store",
+            },
+        )
+
+    @app.get("/api/export/figure")
+    def export_figure_get(
+        frame_idx: int = Query(0, ge=0),
+        format: str = Query("png"),
+        dpi: int = Query(300),
+        show_2d: bool = Query(True),
+        show_plots: bool = Query(True),
+        elev: float | None = Query(None),
+        azim: float | None = Query(None),
+        figure_title: str | None = Query(None),
+        slice_axis: str = Query("y"),
+        slice_frac: float = Query(0.5),
+        slice_thickness_mm: float = Query(0.03),
+        theme: str = Query("light"),
+    ):
+        """Current-frame publication figure (Concept B renderer) as PNG (default 300 DPI) or SVG."""
+        return _figure_response(
+            frame_idx, format, dpi, show_2d, show_plots, elev, azim, figure_title,
+            slice_axis, slice_frac, slice_thickness_mm, theme,
+        )
+
+    @app.post("/api/export/figure")
+    def export_figure_post(
+        frame_idx: int = Query(0, ge=0),
+        format: str = Query("png"),
+        dpi: int = Query(300),
+        show_2d: bool = Query(True),
+        show_plots: bool = Query(True),
+        elev: float | None = Query(None),
+        azim: float | None = Query(None),
+        figure_title: str | None = Query(None),
+        slice_axis: str = Query("y"),
+        slice_frac: float = Query(0.5),
+        slice_thickness_mm: float = Query(0.03),
+        theme: str = Query("light"),
+    ):
+        """POST alias (the app download helper posts) with the same query parameters."""
+        return _figure_response(
+            frame_idx, format, dpi, show_2d, show_plots, elev, azim, figure_title,
+            slice_axis, slice_frac, slice_thickness_mm, theme,
         )
 
     def _start_video_export_job(body: dict[str, Any]) -> dict[str, Any]:

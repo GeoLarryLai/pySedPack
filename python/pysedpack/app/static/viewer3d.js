@@ -56,6 +56,8 @@ export class VisualPlayer {
     this.flatPolyMap = new Map();
     this.containerGroup = null;
     this.platenMesh = null;
+    this.platenEdges = null;
+    this.loadArrows = null;
     this.slicePlaneMesh = null;
     this.flowGroup = null;
     this.shakeGroup = null;
@@ -102,6 +104,7 @@ export class VisualPlayer {
     this.dom.playBtn.onclick = () => this.setPlaying(!this.playing);
     this.dom.stepBack.onclick = () => { this.setPlaying(false); this.seek(this.curFrame - 1); };
     this.dom.stepFwd.onclick = () => { this.setPlaying(false); this.seek(this.curFrame + 1); };
+    this._bindCurveScrub();
     this.dom.speedSel.onchange = () => { this.speed = parseFloat(this.dom.speedSel.value) || 1.0; };
     this.dom.resetCam.onclick = () => this.setCameraPreset("iso");
     this.dom.isoCam.onclick = () => this.setCameraPreset("iso");
@@ -122,6 +125,7 @@ export class VisualPlayer {
 
     this.camera = new THREE.PerspectiveCamera(40, 1, 0.05, 500);
     this.controls = new OrbitControls(this.camera, cv);
+    this.controls.addEventListener("start", () => { this._userMovedCam = true; });
     this.controls.enableDamping = true;
     this.controls.dampingFactor = 0.08;
 
@@ -141,16 +145,23 @@ export class VisualPlayer {
       this._ro = new ResizeObserver(() => this.resize());
       if (this.dom.stage) this._ro.observe(this.dom.stage);
       if (this.dom.miniSlice?.parentElement) this._ro.observe(this.dom.miniSlice.parentElement);
+      if (this.dom.miniHoriz?.parentElement) this._ro.observe(this.dom.miniHoriz.parentElement);
+      if (this.dom.top) this._ro.observe(this.dom.top);
       if (this.dom.miniCurves?.parentElement) this._ro.observe(this.dom.miniCurves.parentElement);
     }
     this.resize();
     this.renderer.setAnimationLoop((now) => this._loop(now));
   }
 
+  _dpr() {
+    return Math.min(window.devicePixelRatio || 1, 2);
+  }
+
   _syncMiniCanvas(cv) {
     if (!cv || !cv.parentElement) return false;
-    const w = Math.max(120, Math.floor(cv.parentElement.clientWidth));
-    const h = Math.max(100, Math.floor(cv.parentElement.clientHeight));
+    const dpr = this._dpr();
+    const w = Math.max(60, Math.floor(cv.parentElement.clientWidth * dpr));
+    const h = Math.max(50, Math.floor(cv.parentElement.clientHeight * dpr));
     if (cv.width !== w || cv.height !== h) {
       cv.width = w;
       cv.height = h;
@@ -166,10 +177,12 @@ export class VisualPlayer {
       this.renderer.setSize(w, h, false);
       this.camera.aspect = w / h;
       this.camera.updateProjectionMatrix();
+      this._fitCameraForAspect();
     }
     const c1 = this._syncMiniCanvas(this.dom.miniSlice);
+    const c3 = this._syncMiniCanvas(this.dom.miniHoriz);
     const c2 = this._syncMiniCanvas(this.dom.miniCurves);
-    if ((c1 || c2) && this.meta) {
+    if ((c1 || c2 || c3) && this.meta) {
       if (this._wantsMiniSlice()) this._draw2DSlice(this.curFrame);
       if (this._wantsMiniCurves()) this._drawCurves(this.curFrame);
     }
@@ -187,26 +200,33 @@ export class VisualPlayer {
     const show2dFull = this.opts.viewMode === "2d";
     const showSliceMini = this._wantsMiniSlice();
     const showCurvesMini = this._wantsMiniCurves();
-    const showStrip = showSliceMini || showCurvesMini;
 
     if (this.dom.canvas3d) this.dom.canvas3d.hidden = show2dFull;
     if (this.dom.canvas2dFull) this.dom.canvas2dFull.hidden = !show2dFull;
-    if (this.dom.bottomStrip) this.dom.bottomStrip.hidden = !showStrip;
-    if (this.dom.miniSlicePanel) {
-      this.dom.miniSlicePanel.hidden = !showSliceMini;
-      this.dom.miniSlicePanel.classList.toggle("solo", showSliceMini && !showCurvesMini);
+    if (this.dom.midCol) this.dom.midCol.hidden = !showSliceMini;
+    if (this.dom.miniCurvesPanel) this.dom.miniCurvesPanel.hidden = !showCurvesMini;
+    if (this.dom.top) {
+      const lay = showSliceMini && showCurvesMini ? "lay-3col"
+        : showSliceMini ? "lay-2d"
+        : showCurvesMini ? "lay-plots" : "lay-3d";
+      this.dom.top.classList.remove("lay-3d", "lay-2d", "lay-plots", "lay-3col");
+      this.dom.top.classList.add(lay);
     }
-    if (this.dom.miniCurvesPanel) {
-      this.dom.miniCurvesPanel.hidden = !showCurvesMini;
-      this.dom.miniCurvesPanel.classList.toggle("solo", showCurvesMini && !showSliceMini);
-    }
-    requestAnimationFrame(() => this.resize());
+    // Re-measure after the grid reflows (twice: next frame and after layout settles).
+    requestAnimationFrame(() => {
+      this.resize();
+      requestAnimationFrame(() => this.resize());
+    });
   }
 
   setOptions(partial) {
     Object.assign(this.opts, partial);
     if (this.containerGroup) this.containerGroup.visible = this.opts.showContainer;
     if (this.platenMesh) this.platenMesh.visible = this.opts.showPlaten;
+    if (!this.opts.showPlaten) {
+      if (this.platenEdges) this.platenEdges.visible = false;
+      if (this.loadArrows) this.loadArrows.visible = false;
+    }
     if (this.slicePlaneMesh) this.slicePlaneMesh.visible = this.opts.showSlice;
     this._updateFlowVisibility(this.curFrame);
     this._applyVibrationVisual(this.curFrame);
@@ -432,11 +452,44 @@ export class VisualPlayer {
     this.shakeGroup.add(this.containerGroup);
 
     // 3. Compaction platen
-    const pGeo = new THREE.BoxGeometry(W * 0.98, 0.07, D * 0.98);
-    const pMat = new THREE.MeshStandardMaterial({ color: 0x9aa4b0, transparent: true, opacity: 0.55, metalness: 0.35, roughness: 0.4 });
+    // Translucent metallic-slate compressor platen slab + crisp dark outline + 5 crimson load arrows
+    const slabT = Math.max(0.035 * H, 0.04);
+    this.platenSlabT = slabT;
+    const pGeo = new THREE.BoxGeometry(W * 0.99, slabT, D * 0.99);
+    const pMat = new THREE.MeshStandardMaterial({
+      color: 0x64748b, transparent: true, opacity: 0.60, metalness: 0.35, roughness: 0.42,
+      depthWrite: false,
+    });
     this.platenMesh = new THREE.Mesh(pGeo, pMat);
     this.platenMesh.visible = false;
+    this.platenMesh.renderOrder = 5;
     this.shakeGroup.add(this.platenMesh);
+    this.platenEdges = new THREE.LineSegments(
+      new THREE.EdgesGeometry(pGeo),
+      new THREE.LineBasicMaterial({ color: 0x1e293b, transparent: true, opacity: 0.95 }),
+    );
+    this.platenEdges.visible = false;
+    this.platenEdges.renderOrder = 6;
+    this.shakeGroup.add(this.platenEdges);
+
+    this.loadArrows = new THREE.Group();
+    const aLen = 0.11 * H;
+    for (const [fx, fy] of [[0.5, 0.5], [0.2, 0.2], [0.8, 0.2], [0.2, 0.8], [0.8, 0.8]]) {
+      const arrow = new THREE.ArrowHelper(
+        new THREE.Vector3(0, -1, 0), new THREE.Vector3(0, 0, 0), aLen, 0xb91c1c, 0.36 * aLen, 0.20 * aLen,
+      );
+      arrow.userData = { fx, fy };
+      for (const part of [arrow.line, arrow.cone]) {
+        part.material = part.material.clone();
+        part.material.depthTest = false;
+        part.material.transparent = true;
+        part.renderOrder = 20;
+      }
+      arrow.line.material.linewidth = 2;
+      this.loadArrows.add(arrow);
+    }
+    this.loadArrows.visible = false;
+    this.shakeGroup.add(this.loadArrows);
 
     // 4. Slice plane indicator
     const sGeo = new THREE.PlaneGeometry(W, H);
@@ -479,8 +532,25 @@ export class VisualPlayer {
     }
   }
 
+  // Narrow columns (Concept B 3-column / 2-column layouts) shrink the horizontal FOV,
+  // so pull the camera back along its current view direction unless the user orbited/zoomed.
+  _fitCameraForAspect() {
+    if (!this.camera || !this.controls || !this.meta) return;
+    const aspect = this.camera.aspect || 1;
+    const factor = Math.max(1, Math.min(1.35, 1.0 / aspect));
+    const prev = this._fitFactor || 1;
+    if (this._userMovedCam) { this._fitFactor = factor; return; }
+    if (Math.abs(factor - prev) < 1e-3) return;
+    const off = this.camera.position.clone().sub(this.controls.target);
+    off.multiplyScalar(factor / prev);
+    this.camera.position.copy(this.controls.target).add(off);
+    this._fitFactor = factor;
+    this.controls.update();
+  }
+
   setCameraPreset(preset) {
     if (!this.camera || !this.controls || !this.meta) return;
+    this._userMovedCam = false;
     const c = this.meta.container;
     const W = c.width_mm || 2.4;
     const D = c.depth_mm || 2.4;
@@ -495,6 +565,8 @@ export class VisualPlayer {
       this.camera.position.set(dist * 0.70, H * 0.60, dist * 0.82);
     }
     this.controls.update();
+    this._fitFactor = 1;
+    this._fitCameraForAspect();
   }
 
   _buildTrackBands() {
@@ -548,13 +620,13 @@ export class VisualPlayer {
       return;
     }
     // Purely visual, render-time offset (stored grain coordinates are untouched).
-    // Phase advances 2.1 rad per frame so it visibly oscillates at 18-24 fps.
+    // Phase advances 1.05 rad per frame so it oscillates calmly (~3 Hz at 18 fps).
     const c = this.meta.container;
     const W = c.width_mm || 2.4;
     const H = c.height_mm || 5.0;
     const vib = this.meta.timeline.vibration;
-    const ph = fi * 2.1;
-    const dx = 0.075 * W * Math.sin(ph);
+    const ph = fi * 1.05;
+    const dx = 0.065 * W * Math.sin(ph);
     const vr = _vibHasVertical(vib) ? Math.max(Number(vib.vertical_ratio) || 0, vib.axis === "vertical" ? 0.6 : 0) : 0;
     const dy = 0.03 * H * vr * Math.sin(ph + 1.1);
     this.shakeGroup.position.set(dx, dy, 0);
@@ -575,6 +647,7 @@ export class VisualPlayer {
     const c = this.meta.container;
     const W = c.width_mm || 2.4;
     const D = c.depth_mm || 2.4;
+    const H = c.height_mm || 5.0;
     const perX = c.lateral === "periodic" || c.lateral === "periodic_x";
     const perY = c.lateral === "periodic";
     const halfW = W * 0.5;
@@ -684,7 +757,29 @@ export class VisualPlayer {
     if (this.platenMesh) {
       const hasPlaten = mf.platen_z_mm != null && this.opts.showPlaten;
       this.platenMesh.visible = hasPlaten;
-      if (hasPlaten) this.platenMesh.position.set(0, mf.platen_z_mm + 0.035, 0);
+      if (this.platenEdges) this.platenEdges.visible = hasPlaten;
+      if (this.loadArrows) this.loadArrows.visible = false;
+      if (hasPlaten) {
+        const slabT = this.platenSlabT || 0.07;
+        const zb = mf.platen_z_mm;
+        const zt = zb + slabT;
+        this.platenMesh.position.set(0, zb + slabT / 2, 0);
+        if (this.platenEdges) this.platenEdges.position.copy(this.platenMesh.position);
+        if (this.loadArrows) {
+          const aLen = 0.11 * H;
+          const zTip = Math.min(zt + 0.004 * H, H);
+          const zTail = Math.min(zt + aLen, H);
+          const len = zTail - zTip;
+          if (len > 0.2 * aLen) {
+            this.loadArrows.visible = true;
+            for (const arrow of this.loadArrows.children) {
+              const { fx, fy } = arrow.userData;
+              arrow.position.set(fx * W - W / 2, zTail, D / 2 - fy * D);
+              arrow.setLength(len, 0.36 * aLen, 0.20 * aLen);
+            }
+          }
+        }
+      }
     }
 
     // Update HUD & playback readouts (honest physics time!)
@@ -692,6 +787,7 @@ export class VisualPlayer {
     const tracks = mf.active_tracks || [mf.stage];
     const badgeTxt = tracks.includes("flow") && mf.stage === "settling" ? "Settling + Flow" : stageLabel;
     this.dom.stageBadge.textContent = `● ${badgeTxt}`;
+    this.dom.stageBadge.style.background = mf.stage === "rest" ? "rgba(107,114,128,.92)" : "";
     this.dom.timeReadout.textContent = `t = ${mf.time_s.toFixed(3)} s · Frame ${fi + 1} / ${this.nFrames}`;
     this.dom.pbReadout.textContent = `${mf.time_s.toFixed(3)} s`;
     this.dom.slider.value = String(fi);
@@ -734,29 +830,53 @@ export class VisualPlayer {
     }
   }
 
+  _horizSliceZ() {
+    // Same rule as video_export._horizontal_slice_z_mm: 40% of final bed height, clamped.
+    const H = this.meta?.container?.height_mm || 5.0;
+    let bed = NaN;
+    const frames = this.meta?.frames || [];
+    for (let i = frames.length - 1; i >= 0; i--) {
+      const v = frames[i].bed_height_mm;
+      if (v != null && Number.isFinite(v) && v > 0) { bed = v; break; }
+    }
+    if (!Number.isFinite(bed)) bed = 0.3 * H;
+    const z = Math.round(0.40 * bed * 100) / 100;
+    return Math.min(Math.max(z, 0.25), Math.max(0.25, 0.75 * H));
+  }
+
   _draw2DSlice(fi) {
     if (!this.meta || !this.frameData) return;
-    const canvases = [];
-    if (this._wantsMiniSlice()) canvases.push(this.dom.miniSlice);
-    if (this.opts.viewMode === "2d") canvases.push(this.dom.canvas2dFull);
-    if (!canvases.length) return;
+    if (this._wantsMiniSlice()) {
+      const vAxis = this.opts.sliceAxis === "x" ? "x" : "y";
+      this._drawSliceCanvas(fi, this.dom.miniSlice, vAxis, null);
+      this._drawSliceCanvas(fi, this.dom.miniHoriz, "z", this._horizSliceZ());
+    }
+    if (this.opts.viewMode === "2d") this._drawSliceCanvas(fi, this.dom.canvas2dFull, this.opts.sliceAxis, null);
+  }
 
+  _drawSliceCanvas(fi, cv, ax, fixedPos) {
+    if (!cv) return;
     const c = this.meta.container;
     const W = c.width_mm || 2.4;
     const D = c.depth_mm || 2.4;
     const H = c.height_mm || 5.0;
     const perX = c.lateral === "periodic" || c.lateral === "periodic_x";
     const perY = c.lateral === "periodic";
-    const ax = this.opts.sliceAxis;
     const axIdx = ax === "x" ? 0 : ax === "y" ? 1 : 2;
     const uIdx = ax === "x" ? 1 : 0;
     const vIdx = ax === "z" ? 1 : 2;
-    const posSlice = this.opts.sliceFrac * (ax === "x" ? W : ax === "y" ? D : H);
+    const posSlice = fixedPos != null ? fixedPos : this.opts.sliceFrac * (ax === "x" ? W : ax === "y" ? D : H);
 
     const mf = this.meta.frames[fi];
-    const phiTxt = mf && mf.porosity != null ? ` · Bed φ=${mf.porosity.toFixed(2)}` : " · settling…";
-    if (this.dom.miniSliceLabel) {
-      this.dom.miniSliceLabel.textContent = `${ax.toUpperCase()} = ${Math.round(this.opts.sliceFrac * 100)}%${phiTxt}`;
+    const phiTxt = mf && mf.porosity != null ? ` · φ=${mf.porosity.toFixed(2)}` : "";
+    if (cv === this.dom.miniSlice) {
+      if (this.dom.miniSliceTitle) this.dom.miniSliceTitle.textContent = "Vertical";
+      if (this.dom.miniSliceLabel) {
+        this.dom.miniSliceLabel.textContent = `${ax.toUpperCase()} = ${Math.round(this.opts.sliceFrac * 100)}%${phiTxt}`;
+      }
+    }
+    if (cv === this.dom.miniHoriz && this.dom.miniHorizLabel) {
+      this.dom.miniHorizLabel.textContent = `Z = ${posSlice.toFixed(2)} mm${phiTxt}`;
     }
 
     const s = this.stride;
@@ -764,8 +884,7 @@ export class VisualPlayer {
     const fd = this.frameData;
     const pm = this.meta.poly_meshes;
 
-    for (const cv of canvases) {
-      if (!cv) continue;
+    {
       if (cv === this.dom.canvas2dFull) {
         cv.width = Math.max(300, this.dom.stage.clientWidth);
         cv.height = Math.max(240, this.dom.stage.clientHeight);
@@ -978,6 +1097,39 @@ export class VisualPlayer {
       ctx.textAlign = "center";
       ctx.fillText(`${barMm} mm`, bx + barPx * 0.5, by - 5);
       ctx.textAlign = "left";
+
+      // Compressor piston bar + 3 crimson downward arrows in vertical slices during compaction
+      if (ax !== "z" && this.opts.showPlaten && mf && mf.platen_z_mm != null && Number.isFinite(mf.platen_z_mm)) {
+        const pz = mf.platen_z_mm;
+        const tBar = 0.03 * H;
+        const yb = oy - pz * scale;
+        const yt = oy - Math.min(pz + tBar, vMax) * scale;
+        ctx.fillStyle = "rgba(71,85,105,0.85)";
+        ctx.fillRect(ox, yt, uMax * scale, Math.max(2, yb - yt));
+        ctx.strokeStyle = "#1e293b";
+        ctx.lineWidth = 1.2;
+        ctx.strokeRect(ox, yt, uMax * scale, Math.max(2, yb - yt));
+        const aLen = 0.07 * H;
+        const top = Math.min(pz + tBar + aLen, vMax);
+        if (top - (pz + tBar) > 0.2 * aLen) {
+          const y0 = oy - top * scale;
+          const y1 = oy - (pz + tBar) * scale;
+          const head = Math.max(5, Math.min(11, 0.32 * (y1 - y0)));
+          ctx.strokeStyle = "#b91c1c";
+          ctx.fillStyle = "#b91c1c";
+          ctx.lineWidth = Math.max(2, 0.012 * cw);
+          for (const fx of [0.22, 0.5, 0.78]) {
+            const x = ox + fx * uMax * scale;
+            ctx.beginPath(); ctx.moveTo(x, y0); ctx.lineTo(x, y1 - head * 0.8); ctx.stroke();
+            ctx.beginPath();
+            ctx.moveTo(x, y1);
+            ctx.lineTo(x - head * 0.5, y1 - head);
+            ctx.lineTo(x + head * 0.5, y1 - head);
+            ctx.closePath();
+            ctx.fill();
+          }
+        }
+      }
     }
   }
 
@@ -985,121 +1137,271 @@ export class VisualPlayer {
     const cv = this.dom.miniCurves;
     if (!cv || !this.meta) return;
     const ctx = cv.getContext("2d");
-    const cw = cv.width, ch = cv.height;
+    const dpr = this._dpr();
+    const cw = cv.width / dpr;
+    const ch = cv.height / dpr;
+    ctx.save();
+    ctx.scale(dpr, dpr);
     ctx.clearRect(0, 0, cw, ch);
     ctx.fillStyle = "#ffffff";
     ctx.fillRect(0, 0, cw, ch);
 
     const frames = this.meta.frames;
-    if (!frames.length) return;
+    if (!frames.length) { ctx.restore(); return; }
 
-    const padL = 48, padR = 14, padT = 8, padB = 26;
-    const gap = 10;
+    const wide = cw >= 520;
+    const padL = wide ? 62 : 50, padR = 10, padT = 4, padB = 34;
+    const gap = 7;
     const pw = Math.max(40, cw - padL - padR);
-    const totalH = Math.max(60, ch - padT - padB);
-    const trackH = Math.max(24, (totalH - 2 * gap) / 3);
+    const totalH = Math.max(80, ch - padT - padB);
+    const nTracks = 5;
+    const trackH = Math.max(18, (totalH - (nTracks - 1) * gap) / nTracks);
     const nF = Math.max(1, frames.length - 1);
+    this._curveGeom = { padL, pw, nF };
 
+    const num = (v, d = 0) => (v != null && Number.isFinite(v) ? v : d);
+    const times = frames.map((f) => num(f.timeline_t_s, num(f.time_s)));
+    const tMax = Math.max(times[times.length - 1] || 0, 1e-3);
     const poros = frames.map((f) => (f.porosity != null && Number.isFinite(f.porosity) ? f.porosity : NaN));
-    const stresses = frames.map((f) => (f.stress_mpa != null && Number.isFinite(f.stress_mpa) ? f.stress_mpa : 0));
+    const perms = frames.map((f) => (f.permeability_md != null && Number.isFinite(f.permeability_md) && f.permeability_md > 0 ? f.permeability_md : NaN));
     const beds = frames.map((f) => (f.bed_height_mm != null && Number.isFinite(f.bed_height_mm) ? f.bed_height_mm : NaN));
+    const axVals = frames.map((f) => num(f.accel_x_g));
+    const azVals = frames.map((f) => num(f.accel_z_g));
+    const szVals = frames.map((f) => num(f.stress_z_mpa, num(f.stress_mpa)));
+    const sxVals = frames.map((f) => num(f.stress_x_mpa));
+    const syVals = frames.map((f) => num(f.stress_y_mpa));
 
     const finitePoros = poros.filter(Number.isFinite);
     const pMin = finitePoros.length ? Math.max(0.0, Math.floor(Math.min(...finitePoros) * 10 - 0.5) / 10) : 0.0;
     const pMax = finitePoros.length ? Math.min(1.0, Math.ceil(Math.max(...finitePoros) * 10 + 0.5) / 10) : 0.6;
-    const sMax = Math.max(1.0, Math.ceil(Math.max(...stresses, 0) / 5) * 5);
+    const lp = perms.filter(Number.isFinite).map(Math.log10);
+    let kLoLog = lp.length ? Math.floor(Math.min(...lp) - 0.15) : 1;
+    let kHiLog = lp.length ? Math.ceil(Math.max(...lp) + 0.15) : 5;
+    if (kHiLog - kLoLog < 1) kHiLog = kLoLog + 1;
     const finiteBeds = beds.filter(Number.isFinite);
-    const bMax = finiteBeds.length ? Math.max(0.5, Math.ceil(Math.max(...finiteBeds) * 2) / 2) : 2.0;
+    const bMax = finiteBeds.length ? Math.max(0.5, Math.max(...finiteBeds) * 1.12) : 2.0;
+    const aAbsMax = Math.max(0.5, ...axVals.map(Math.abs), ...azVals.map(Math.abs));
+    const aLim = Math.ceil(aAbsMax * 1.18 * 2) / 2;
+    const sMax = Math.max(1.0, Math.max(...szVals, ...sxVals, ...syVals, 0) * 1.10);
 
+    const C = { phi: "#0e7490", k: "#059669", bed: "#b45309", ax: "#ea580c", az: "#2563eb", sz: "#111827", sx: "#dc2626", sy: "#2563eb" };
+    const fmtK = (v) => (v >= 1000 ? (v / 1000 >= 10 ? (v / 1000).toFixed(0) : (v / 1000).toFixed(1)) + "k" : v >= 10 ? v.toFixed(0) : v.toFixed(1));
     const tracks = [
-      { label: "Bed Porosity φ (-)", vals: poros, color: "#1f6b7d", minV: pMin, maxV: Math.max(pMin + 0.1, pMax), fmt: (v) => v.toFixed(2) },
-      { label: "Stress σ (MPa)", vals: stresses, color: "#65568a", minV: 0.0, maxV: sMax, fmt: (v) => v.toFixed(0) },
-      { label: "Bed Height h (mm)", vals: beds, color: "#b45309", minV: 0.0, maxV: bMax, fmt: (v) => v.toFixed(1) },
+      { label: "Porosity φ", col: C.phi, minV: pMin, maxV: Math.max(pMin + 0.1, pMax), fmt: (v) => v.toFixed(2),
+        series: [{ vals: poros, color: C.phi, lw: 2.2 }] },
+      { label: "Perm k (mD)", col: C.k, minV: kLoLog, maxV: kHiLog, log: true, fmt: (v) => fmtK(10 ** v),
+        series: [{ vals: perms.map((v) => (Number.isFinite(v) ? Math.log10(v) : NaN)), color: C.k, lw: 2.2 }] },
+      { label: "Bed h (mm)", col: C.bed, minV: 0.0, maxV: bMax, fmt: (v) => v.toFixed(1),
+        series: [{ vals: beds, color: C.bed, lw: 2.2 }] },
+      { label: "Shaking a (g)", col: C.ax, minV: -aLim, maxV: aLim, fmt: (v) => v.toFixed(1), zeroLine: true,
+        legend: [["aₓ", C.ax], ["aᵣ", C.az]],
+        series: [{ vals: axVals, color: C.ax, lw: 2.2 }, { vals: azVals, color: C.az, lw: 2.0 }] },
+      { label: "Stress σ (MPa)", col: C.sz, minV: 0.0, maxV: sMax, fmt: (v) => v.toFixed(0),
+        legend: [["σᵣ", C.sz], ["σₓ", C.sx], ["σᵧ", C.sy]],
+        series: [{ vals: szVals, color: C.sz, lw: 2.3 }, { vals: sxVals, color: C.sx, lw: 2.1 }, { vals: syVals, color: C.sy, lw: 2.1 }] },
     ];
+    // unicode subscripts fallback: use plain labels for legend clarity
+    tracks[3].legend = [["ax", C.ax], ["az", C.az]];
+    tracks[4].legend = [["σz", C.sz], ["σx", C.sx], ["σy", C.sy]];
+
+    const tl = this.meta.timeline || {};
+    const phaseCols = { settling: "#1f6b7d", flow: "#3b6790", vibration: "#9a6b2f", compaction: "#65568a", rest: "#6b7280" };
+    const xOf = (i) => padL + ((times[i] - times[0]) / Math.max(tMax - times[0], 1e-9)) * pw;
+    const innerTop = 3, innerBot = 3;
+
+    const mf = frames[fi];
+    const phiC = mf.porosity != null && Number.isFinite(mf.porosity) ? mf.porosity : NaN;
+    const kC = perms[fi];
+    const bedC = beds[fi];
+    const sgn = (v) => (Math.abs(v) < 0.05 ? "0.0" : (v > 0 ? "+" : "") + v.toFixed(1));
+    const badges = [
+      { text: Number.isFinite(phiC) ? `φ = ${phiC.toFixed(2)}` : "φ = —", col: C.phi, left: false },
+      { text: Number.isFinite(kC) ? `k = ${kC >= 1000 ? (kC / 1000).toFixed(1) + " D" : kC.toFixed(0) + " mD"}` : "k = —", col: C.k, left: false },
+      { text: Number.isFinite(bedC) ? `h = ${bedC.toFixed(2)} mm` : "h = —", col: C.bed, left: true },
+      { text: `ax = ${sgn(axVals[fi])}, az = ${sgn(azVals[fi])} g`, col: C.ax, left: false },
+      { text: `σz = ${szVals[fi].toFixed(1)} MPa`, col: C.sz, left: false },
+    ];
+
+    const fsTick = wide ? 11 : 9.5;
+    const fsLab = wide ? 12 : 10.5;
+    const fsBadge = wide ? 11.5 : 10;
 
     tracks.forEach((tr, ti) => {
       const yTop = padT + ti * (trackH + gap);
       const yBot = yTop + trackH;
-
-      // Subtle background + baseline
       ctx.fillStyle = "#fafaf8";
       ctx.fillRect(padL, yTop, pw, trackH);
-      ctx.strokeStyle = "#e5e7eb";
+
+      // Soft pastel phase shading
+      ctx.save();
+      ctx.beginPath(); ctx.rect(padL, yTop, pw, trackH); ctx.clip();
+      ctx.globalAlpha = 0.07;
+      for (const key of ["settling", "flow", "vibration", "compaction"]) {
+        const seg = tl[key];
+        if (!seg || !seg.enabled) continue;
+        const xa = padL + ((Number(seg.t_start) || 0) - times[0]) / Math.max(tMax - times[0], 1e-9) * pw;
+        const xb = padL + ((Number(seg.t_end) || 0) - times[0]) / Math.max(tMax - times[0], 1e-9) * pw;
+        ctx.fillStyle = phaseCols[key];
+        ctx.fillRect(Math.max(padL, xa), yTop, Math.min(padL + pw, xb) - Math.max(padL, xa), trackH);
+      }
+      ctx.restore();
+
+      ctx.strokeStyle = "#e5e6e2";
       ctx.lineWidth = 1;
-      ctx.strokeRect(padL, yTop, pw, trackH);
+      ctx.strokeRect(padL + 0.5, yTop + 0.5, pw - 1, trackH - 1);
 
-      // Y-axis numeric min / max ticks
-      ctx.fillStyle = "#4b5563";
-      ctx.font = "10px system-ui,sans-serif";
+      const span = Math.max(tr.maxV - tr.minV, 1e-9);
+      const yOf = (v) => yBot - innerBot - Math.max(0, Math.min(1, (v - tr.minV) / span)) * (trackH - innerTop - innerBot);
+
+      // horizontal gridlines + y ticks
+      ctx.font = `${fsTick}px system-ui,sans-serif`;
       ctx.textAlign = "right";
-      ctx.fillText(tr.fmt(tr.maxV), padL - 5, yTop + 9);
-      ctx.fillText(tr.fmt(tr.minV), padL - 5, yBot - 1);
+      ctx.fillStyle = "#60646c";
+      const ticks = tr.log
+        ? Array.from({ length: Math.round(tr.maxV - tr.minV) + 1 }, (_, k) => tr.minV + k).filter((_, k, a) => a.length <= 4 || k % Math.ceil(a.length / 4) === 0)
+        : [tr.minV, (tr.minV + tr.maxV) / 2, tr.maxV];
+      for (const tv of ticks) {
+        const y = yOf(tv);
+        ctx.strokeStyle = "#e5e6e2";
+        ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(padL + pw, y); ctx.stroke();
+        ctx.fillText(tr.fmt(tv), padL - 5, Math.min(yBot - 1, Math.max(yTop + fsTick - 1, y + fsTick * 0.35)));
+      }
+      if (tr.zeroLine) {
+        ctx.save();
+        ctx.setLineDash([4, 3]);
+        ctx.strokeStyle = "#b8bec8";
+        ctx.beginPath(); ctx.moveTo(padL, yOf(0)); ctx.lineTo(padL + pw, yOf(0)); ctx.stroke();
+        ctx.restore();
+      }
 
-      // Series title inside top-left
-      ctx.fillStyle = tr.color;
-      ctx.font = "600 10.5px system-ui,sans-serif";
-      ctx.textAlign = "left";
-      ctx.fillText(tr.label, padL + 6, yTop + 11);
-
-      // Plot line breaking cleanly across NaN (pre-bed free-fall frames)
-      const span = Math.max(tr.maxV - tr.minV, 1e-4);
-      ctx.strokeStyle = tr.color;
-      ctx.lineWidth = 1.9;
-      ctx.beginPath();
-      let penDown = false;
-      for (let i = 0; i < tr.vals.length; i++) {
-        const v = tr.vals[i];
-        if (!Number.isFinite(v)) {
-          penDown = false;
-          continue;
+      // curves
+      ctx.save();
+      ctx.beginPath(); ctx.rect(padL, yTop, pw, trackH); ctx.clip();
+      ctx.lineJoin = "round";
+      for (const s of tr.series) {
+        ctx.strokeStyle = s.color;
+        ctx.lineWidth = s.lw;
+        ctx.beginPath();
+        let penDown = false;
+        for (let i = 0; i < s.vals.length; i++) {
+          const v = s.vals[i];
+          if (!Number.isFinite(v)) { penDown = false; continue; }
+          const x = xOf(i);
+          const y = yOf(v);
+          if (!penDown) { ctx.moveTo(x, y); penDown = true; } else { ctx.lineTo(x, y); }
         }
-        const x = padL + (i / nF) * pw;
-        const y = yBot - Math.max(0, Math.min(1, (v - tr.minV) / span)) * (trackH - 4) - 2;
-        if (!penDown) {
-          ctx.moveTo(x, y);
-          penDown = true;
-        } else {
-          ctx.lineTo(x, y);
+        ctx.stroke();
+      }
+      ctx.restore();
+
+      // rotated bold y label
+      ctx.save();
+      ctx.translate(wide ? 15 : 12, (yTop + yBot) / 2);
+      ctx.rotate(-Math.PI / 2);
+      ctx.fillStyle = tr.col;
+      ctx.font = `700 ${fsLab}px system-ui,sans-serif`;
+      ctx.textAlign = "center";
+      ctx.fillText(tr.label, 0, 0);
+      ctx.restore();
+
+      // legend (top-left)
+      let lx = padL + 6;
+      if (tr.legend) {
+        ctx.font = `600 ${fsBadge - 0.5}px system-ui,sans-serif`;
+        ctx.textAlign = "left";
+        for (const [nm, col] of tr.legend) {
+          ctx.strokeStyle = col; ctx.lineWidth = 2.4;
+          ctx.beginPath(); ctx.moveTo(lx, yTop + 9); ctx.lineTo(lx + 14, yTop + 9); ctx.stroke();
+          ctx.fillStyle = "#374151";
+          ctx.fillText(nm, lx + 17, yTop + 12.5);
+          lx += 17 + ctx.measureText(nm).width + 9;
         }
       }
-      ctx.stroke();
+
+      // live numeric badge
+      const b = badges[ti];
+      ctx.font = `700 ${fsBadge}px system-ui,sans-serif`;
+      const bw = ctx.measureText(b.text).width + 10;
+      const bh = fsBadge + 6;
+      const bx = b.left ? lx + 2 : padL + pw - bw - 4;
+      const by = yTop + 3;
+      ctx.fillStyle = "rgba(250,250,248,0.88)";
+      ctx.beginPath();
+      if (ctx.roundRect) ctx.roundRect(bx, by, bw, bh, 4); else ctx.rect(bx, by, bw, bh);
+      ctx.fill();
+      ctx.fillStyle = b.col;
+      ctx.textAlign = "left";
+      ctx.fillText(b.text, bx + 5, by + bh - 5);
     });
 
-    // Vertical playhead across all 3 tracks
-    const px = padL + (fi / nF) * pw;
-    ctx.strokeStyle = "#1d1d1f";
-    ctx.lineWidth = 1.4;
+    // crisp current-frame playhead across all tracks
+    const px = xOf(Math.max(0, Math.min(frames.length - 1, fi)));
+    ctx.strokeStyle = "rgba(29,29,31,0.88)";
+    ctx.lineWidth = 1.3;
     ctx.beginPath();
-    ctx.moveTo(px, padT);
-    ctx.lineTo(px, padT + totalH);
+    for (let ti = 0; ti < nTracks; ti++) {
+      const yTop = padT + ti * (trackH + gap);
+      ctx.moveTo(px, yTop); ctx.lineTo(px, yTop + trackH);
+    }
     ctx.stroke();
 
-    // Shared Time t (s) X-axis ticks & label (with clean bottom clearance)
-    const xAxisY = padT + totalH + 11;
-    ctx.fillStyle = "#374151";
-    ctx.font = "10px system-ui,sans-serif";
-    const t0 = frames[0].time_s || 0;
-    const tMid = frames[Math.floor(nF / 2)].time_s || 0;
-    const tEnd = frames[nF].time_s || 0;
-    ctx.textAlign = "left";
-    ctx.fillText(`${t0.toFixed(2)} s`, padL, xAxisY);
-    ctx.textAlign = "center";
-    ctx.fillText(`${tMid.toFixed(2)} s`, padL + pw * 0.5, xAxisY);
-    ctx.textAlign = "right";
-    ctx.fillText(`${tEnd.toFixed(2)} s`, padL + pw, xAxisY);
-
-    ctx.fillStyle = "#1f2937";
-    ctx.font = "600 10px system-ui,sans-serif";
-    ctx.textAlign = "center";
-    ctx.fillText("Physics Time t (s)", padL + pw * 0.5, ch - 3);
-    ctx.textAlign = "left";
-
-    const mf = frames[fi];
-    const phiStr = mf.porosity != null ? mf.porosity.toFixed(2) : "—";
-    const bedStr = mf.bed_height_mm != null ? `${mf.bed_height_mm.toFixed(2)} mm` : "—";
-    if (this.dom.miniCurveLabel) {
-      this.dom.miniCurveLabel.textContent = `Bed φ=${phiStr} · σ=${mf.stress_mpa.toFixed(1)} MPa · h=${bedStr}`;
+    // x axis ticks in timeline seconds
+    const xAxisY = padT + totalH + 14;
+    ctx.fillStyle = "#4b5563";
+    ctx.font = `${fsTick}px system-ui,sans-serif`;
+    const t0 = times[0];
+    for (const fr of [0, 0.25, 0.5, 0.75, 1]) {
+      const t = t0 + fr * (tMax - t0);
+      ctx.textAlign = fr === 0 ? "left" : fr === 1 ? "right" : "center";
+      ctx.fillText(t.toFixed(2), padL + fr * pw, xAxisY);
     }
+    ctx.fillStyle = "#1f2937";
+    ctx.font = `700 ${fsLab}px system-ui,sans-serif`;
+    ctx.textAlign = "center";
+    ctx.fillText("Timeline t (s)", padL + pw * 0.5, ch - 4);
+    ctx.textAlign = "left";
+    ctx.restore();
+  }
+
+  _bindCurveScrub() {
+    const cv = this.dom.miniCurves;
+    if (!cv || cv._scrubBound) return;
+    cv._scrubBound = true;
+    const toFrame = (ev) => {
+      const g = this._curveGeom;
+      if (!g || !this.meta || this.nFrames <= 0) return null;
+      const rect = cv.getBoundingClientRect();
+      const x = ev.clientX - rect.left;
+      const frames = this.meta.frames;
+      const times = frames.map((f) => (f.timeline_t_s != null ? f.timeline_t_s : f.time_s) || 0);
+      const t0 = times[0], t1 = Math.max(times[times.length - 1], t0 + 1e-9);
+      const frac = Math.max(0, Math.min(1, (x - g.padL) / Math.max(g.pw, 1)));
+      const t = t0 + frac * (t1 - t0);
+      let best = 0, bd = Infinity;
+      for (let i = 0; i < times.length; i++) {
+        const d = Math.abs(times[i] - t);
+        if (d < bd) { bd = d; best = i; }
+      }
+      return best;
+    };
+    let dragging = false;
+    cv.addEventListener("pointerdown", (ev) => {
+      if (ev.button !== 0) return;
+      dragging = true;
+      cv.setPointerCapture?.(ev.pointerId);
+      this.setPlaying(false);
+      const f = toFrame(ev);
+      if (f != null) this.seek(f);
+      ev.preventDefault();
+    });
+    cv.addEventListener("pointermove", (ev) => {
+      if (!dragging) return;
+      const f = toFrame(ev);
+      if (f != null) this.seek(f);
+    });
+    const end = (ev) => { dragging = false; try { cv.releasePointerCapture?.(ev.pointerId); } catch (_) {} };
+    cv.addEventListener("pointerup", end);
+    cv.addEventListener("pointercancel", end);
   }
 
   _loop(now) {

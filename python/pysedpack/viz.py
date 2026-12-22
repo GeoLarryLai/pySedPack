@@ -110,10 +110,34 @@ def _grain_color(mat_id, grain_names):
     return DEFAULT_PALETTE[mat_id % len(DEFAULT_PALETTE)]
 
 
+def _bent_plate_section_polys(verts_mm, ax_idx, slice_pos, half_t_mm, u_idx, v_idx):
+    """Bent-plate section polygons: plane cut when half_t_mm ~ 0, else slab projection per prism segment."""
+    from .deformation import slice_bent_plate_2d
+    if half_t_mm <= 1e-6:
+        return slice_bent_plate_2d(verts_mm, ax_idx, slice_pos, u_idx, v_idx)
+    polys = []
+    if verts_mm.shape[0] < 36:
+        return polys
+    for sgi in range(8):
+        seg = verts_mm[sgi * 4:(sgi + 2) * 4]
+        poly = slab_convex_polyhedron(seg, ax_idx, slice_pos, half_t_mm)
+        if poly is None or len(poly) < 3:
+            continue
+        # slab_convex_polyhedron returns coordinates of the two non-axis dims in ascending index order
+        cols = [i for i in range(3) if i != ax_idx]
+        if cols != [u_idx, v_idx]:
+            poly = poly[:, ::-1]
+        x, y = poly[:, 0], poly[:, 1]
+        if abs(float(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1)))) < 4e-5:
+            continue
+        polys.append(poly)
+    return polys
+
+
 def plot_virtual_thin_section(positions_m, radii_m=None, mat_ids=None, *, polyhedra=None, bent_plates=None, container_mm=None,
                               slice_axis="y", slice_pos_m=None, grain_names=None,
                               epoxy_color="#2B7BBA", ax=None, title=None,
-                              save_path=None):
+                              save_path=None, slice_thickness_m=0.0):
     """Analytical virtual blue-epoxy thin section through a 3D sphere pack.
 
     Each sphere with |c - c_slice| < r yields a circle of radius
@@ -122,7 +146,8 @@ def plot_virtual_thin_section(positions_m, radii_m=None, mat_ids=None, *, polyhe
     if polyhedra is not None:
         fig, ax_out, phi_out = plot_polyhedra_thin_section(
             polyhedra, slice_axis=slice_axis, slice_pos_m=slice_pos_m, grain_names=grain_names,
-            container_mm=container_mm, epoxy_color=epoxy_color, ax=ax, title=title, save_path=None)
+            container_mm=container_mm, epoxy_color=epoxy_color, ax=ax, title=title, save_path=None,
+            slice_thickness_m=slice_thickness_m)
         if bent_plates is not None and len(bent_plates.get("mat_ids", [])) > 0:
             from matplotlib.patches import Polygon as MplPolygon
             from .deformation import slice_bent_plate_2d
@@ -135,7 +160,7 @@ def plot_virtual_thin_section(positions_m, radii_m=None, mat_ids=None, *, polyhe
             bp_patches, bp_cols = [], []
             for bi in range(bp_v.shape[0]):
                 col_b = _grain_color(int(bp_m[bi]), grain_names)
-                for seg_poly in slice_bent_plate_2d(bp_v[bi], ax_idx, s_mm, u_idx, v_idx):
+                for seg_poly in _bent_plate_section_polys(bp_v[bi], ax_idx, s_mm, 0.5 * slice_thickness_m * _M2MM, u_idx, v_idx):
                     bp_patches.append(MplPolygon(seg_poly, closed=True))
                     bp_cols.append(col_b)
             if bp_patches:
@@ -155,8 +180,8 @@ def plot_virtual_thin_section(positions_m, radii_m=None, mat_ids=None, *, polyhe
     if slice_pos_m is None:
         slice_pos_m = 0.5 * (float((pos[:, k] - rad).min())
                              + float((pos[:, k] + rad).max()))
-    d = pos[:, k] - slice_pos_m
-    hit = np.abs(d) < rad
+    d = np.maximum(np.abs(pos[:, k] - slice_pos_m) - 0.5 * max(0.0, float(slice_thickness_m)), 0.0)
+    hit = d < rad
     r_cut = np.sqrt(np.maximum(rad[hit] ** 2 - d[hit] ** 2, 0.0))
     uv = pos[hit][:, plane]
     hit_ids = ids[hit]
@@ -732,8 +757,100 @@ def slice_sphero_polyhedron(vertices, rounding_r, plane_axis, plane_pos, faces=N
     return _hull_2d_ccw(np.vstack(pts_list))
 
 
+def _pair_plane_crossings(v, k, plane, plane_axes):
+    """(u, v) points where vertex-pair segments of convex v cross coord[k] == plane."""
+    d = v[:, k] - plane
+    n = len(v)
+    pts = []
+    for i in range(n):
+        di = float(d[i])
+        for j in range(i + 1, n):
+            dj = float(d[j])
+            if (di < 0.0 and dj > 0.0) or (di > 0.0 and dj < 0.0):
+                t = -di / (dj - di)
+                pts.append((v[i] + t * (v[j] - v[i]))[plane_axes])
+    return pts
+
+
+def slab_convex_polyhedron(vertices, plane_axis, plane_pos, half_t, faces=None):
+    """Orthographic projection of (convex polyhedron clipped to slab |x_k - plane_pos| <= half_t).
+
+    Exact for convex polyhedra: hull of the vertices inside the slab plus the crossings of
+    every vertex pair with the two slab faces. half_t ~ 0 gives the plane cut.
+    """
+    if half_t <= 1e-12:
+        return slice_convex_polyhedron(vertices, plane_axis, plane_pos, faces=faces)
+    v = np.asarray(vertices, dtype=float)
+    k = _AXES[plane_axis] if isinstance(plane_axis, str) else int(plane_axis)
+    plane_axes = [i for i in range(3) if i != k]
+    lo, hi = plane_pos - half_t, plane_pos + half_t
+    a = v[:, k]
+    if float(a.max()) < lo or float(a.min()) > hi:
+        return None
+    inside = (a >= lo) & (a <= hi)
+    pts = [p for p in v[inside][:, plane_axes]]
+    pts += _pair_plane_crossings(v, k, lo, plane_axes)
+    pts += _pair_plane_crossings(v, k, hi, plane_axes)
+    if len(pts) < 3:
+        return None
+    return _hull_2d_ccw(np.asarray(pts, dtype=float))
+
+
+def _edges_of(v, faces):
+    if faces is None:
+        _, _, faces = convex_faces(v)
+    edges = set()
+    for tri in faces:
+        for a, b in ((0, 1), (1, 2), (2, 0)):
+            edges.add(tuple(sorted((int(tri[a]), int(tri[b])))))
+    return edges
+
+
+def slab_sphero_polyhedron(vertices, rounding_r, plane_axis, plane_pos, half_t, faces=None):
+    """Projection of (sphero-polyhedron clipped to the slab |x_k - plane_pos| <= half_t).
+
+    The rounded body is the union of balls of radius r centred on the core. The projection of a
+    ball clipped to the slab is a disk of radius sqrt(r^2 - d^2), where d is the distance from the
+    ball centre to the slab along k. The result is the convex hull of those disks over the core
+    (vertices, sampled edges, and edge crossings of the slab faces and of the r-expanded slab faces).
+    """
+    v = np.asarray(vertices, dtype=float)
+    r = float(rounding_r)
+    if half_t <= 1e-12:
+        return slice_sphero_polyhedron(v, r, plane_axis, plane_pos, faces=faces)
+    if r <= 1e-15:
+        return slab_convex_polyhedron(v, plane_axis, plane_pos, half_t, faces=faces)
+    k = _AXES[plane_axis] if isinstance(plane_axis, str) else int(plane_axis)
+    plane_axes = [i for i in range(3) if i != k]
+    lo, hi = plane_pos - half_t, plane_pos + half_t
+    a = v[:, k]
+    if float(a.max()) < lo - r or float(a.min()) > hi + r:
+        return None
+    samples = [p for p in v]
+    edges = _edges_of(v, faces)
+    for i, j in edges:
+        for f in np.linspace(0.0, 1.0, 9)[1:-1]:
+            samples.append(v[i] + f * (v[j] - v[i]))
+        for plane in (lo - r, lo, hi, hi + r):
+            di, dj = v[i, k] - plane, v[j, k] - plane
+            if (di < 0.0 and dj > 0.0) or (di > 0.0 and dj < 0.0):
+                t = -di / (dj - di)
+                samples.append(v[i] + t * (v[j] - v[i]))
+    angles = np.linspace(0.0, 2.0 * math.pi, 32, endpoint=False)
+    unit = np.column_stack([np.cos(angles), np.sin(angles)])
+    pts_list = []
+    for c in samples:
+        d = max(0.0, lo - float(c[k]), float(c[k]) - hi)
+        if d < r - 1e-15:
+            rho = math.sqrt(max(0.0, r * r - d * d))
+            pts_list.append(c[plane_axes] + rho * unit)
+    if not pts_list:
+        return None
+    return _hull_2d_ccw(np.vstack(pts_list))
+
+
 def polyhedra_thin_section_polygons(geometry, *, slice_axis="y", slice_pos_m=None,
-                                    include_rounding=True):
+                                    include_rounding=True, slice_thickness_m=0.0):
     """Cut every true polyhedron with a plane; return list of (polygon_m, mat_id).
 
     When include_rounding=True (default), returns the exact physical outer cross-section
@@ -747,7 +864,10 @@ def polyhedra_thin_section_polygons(geometry, *, slice_axis="y", slice_pos_m=Non
     out = []
     for g in grains:
         rr = float(g.get("rounding_m", 0.0)) if include_rounding else 0.0
-        poly = slice_sphero_polyhedron(g["vertices"], rr, slice_axis, slice_pos_m)
+        if slice_thickness_m > 1e-12:
+            poly = slab_sphero_polyhedron(g["vertices"], rr, slice_axis, slice_pos_m, 0.5 * slice_thickness_m)
+        else:
+            poly = slice_sphero_polyhedron(g["vertices"], rr, slice_axis, slice_pos_m)
         if poly is None:
             continue
         out.append((poly, g["mat_id"]))
@@ -773,7 +893,8 @@ def plot_polyhedra_thin_section(geometry, *, slice_axis="y", slice_pos_m=None,
                                 save_path=None, dpi=220, vertical_axis=None,
                                 z_range_mm=None, scale_bar_loc="top",
                                 include_rounding=True, crop_to_bed=True,
-                                bed_top_percentile=95.0, wrap_periodic=True):
+                                bed_top_percentile=95.0, wrap_periodic=True,
+                                slice_thickness_m=0.0):
     """Virtual blue-epoxy thin section through true polyhedra (real polygonal cross-sections).
 
     include_rounding=True (default): slices the exact physical outer surface (core + rounding_radius).
@@ -789,7 +910,7 @@ def plot_polyhedra_thin_section(geometry, *, slice_axis="y", slice_pos_m=None,
     labels = ["x", "y", "z"]
     polys, slice_pos_m = polyhedra_thin_section_polygons(
         geometry, slice_axis=slice_axis, slice_pos_m=slice_pos_m,
-        include_rounding=include_rounding)
+        include_rounding=include_rounding, slice_thickness_m=slice_thickness_m)
 
     if container_mm is not None:
         dims = list(container_mm)

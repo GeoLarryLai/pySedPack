@@ -98,6 +98,7 @@ pub struct Bond<R: Real> {
     pub moment_t: R,
     /// Bending moment vector perpendicular to `n_hat`, acting on `i`.
     pub moment_b: [R; 3],
+    pub plastic_bend: R,
     pub intact: bool,
     pub yielded: bool,
 }
@@ -115,6 +116,8 @@ pub struct BondKinematics<R: Real> {
     pub inv_mass_i: R,
     /// Inverse mass of `j` (0 = fixed / infinite mass).
     pub inv_mass_j: R,
+    pub inv_inertia_i: R,
+    pub inv_inertia_j: R,
 }
 
 /// Loads produced by one bond update. The force on `j` is `-force_i`.
@@ -132,6 +135,10 @@ pub struct BondSystem<R: Real> {
     pub bonds: Vec<Bond<R>>,
     /// Stiffness scale at which the stored bond loads were accumulated.
     pub last_scale: R,
+    /// Whether plastic yielding / strength caps are active (disable during softened settling).
+    pub plasticity_enabled: bool,
+    /// Cached O(1) lookup of intact bonded pairs (min(i,j), max(i,j)).
+    pub bonded_pairs: std::collections::HashSet<(usize, usize)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -238,6 +245,7 @@ impl<R: Real> Bond<R> {
             force_s: v_zero(),
             moment_t: R::ZERO,
             moment_b: v_zero(),
+            plastic_bend: R::ZERO,
             intact: true,
             yielded: false,
         }
@@ -276,6 +284,7 @@ impl<R: Real> Bond<R> {
         self.force_s = v_zero();
         self.moment_t = R::ZERO;
         self.moment_b = v_zero();
+        self.plastic_bend = R::ZERO;
     }
 
     /// Advance the bond state by `dt` and return the loads to apply.
@@ -289,6 +298,17 @@ impl<R: Real> Bond<R> {
         dt: R,
         stiffness_scale: R,
         z_locked_2d: bool,
+    ) -> Option<BondLoad<R>> {
+        self.update_with_plasticity(kin, dt, stiffness_scale, z_locked_2d, true)
+    }
+
+    pub fn update_with_plasticity(
+        &mut self,
+        kin: &BondKinematics<R>,
+        dt: R,
+        stiffness_scale: R,
+        z_locked_2d: bool,
+        plasticity_enabled: bool,
     ) -> Option<BondLoad<R>> {
         if !self.intact {
             return None;
@@ -344,17 +364,36 @@ impl<R: Real> Bond<R> {
             self.moment_b[1] = R::ZERO;
         }
 
-        // 5. Strength / yield limits (scaled with the stiffness).
+        // 5. Strength / yield limits (gated on plasticity_enabled so softened settling stays elastic).
+        if plasticity_enabled {
         let sigma_t_eff = p.tensile_strength * s;
         let tau_c_eff = p.shear_strength * s;
         let sigma_y_eff = p.yield_moment_stress * s;
 
-        // 5a. Plastic hinge: cap bending and twisting moments.
+        // 5a. Plastic hinge with bilinear isotropic hardening (8% post-yield, 35% kink-band lock-up > 0.65 rad).
         if sigma_y_eff > R::ZERO {
             let m_y = sigma_y_eff * inertia / rb;
+            let kb = kn * inertia;
+            let h_ratio = if self.plastic_bend > R::from_f64(0.45) {
+                R::from_f64(0.55)
+            } else {
+                R::from_f64(0.10)
+            };
+            let m_cap = if !p.breakable && kb > R::ZERO {
+                m_y + h_ratio * kb * self.plastic_bend
+            } else {
+                m_y
+            };
             let mb = v_norm(self.moment_b);
-            if mb > m_y {
-                self.moment_b = v_scale(self.moment_b, m_y / mb);
+            if mb > m_cap {
+                if !p.breakable && kb > R::ZERO {
+                    let d_theta_p = (mb - m_cap) / (kb * (R::ONE + h_ratio));
+                    self.plastic_bend = self.plastic_bend + d_theta_p;
+                    let new_cap = m_y + h_ratio * kb * self.plastic_bend;
+                    self.moment_b = v_scale(self.moment_b, new_cap / mb);
+                } else {
+                    self.moment_b = v_scale(self.moment_b, m_y / mb);
+                }
                 self.yielded = true;
             }
             let t_y = sigma_y_eff * polar / rb;
@@ -416,7 +455,9 @@ impl<R: Real> Bond<R> {
             }
         }
 
-        // 6. Viscous damping (sent with the load, not stored in the elastic state).
+        } // end if plasticity_enabled
+
+        // 6. Viscous damping (translational + rotational; sent with load, not stored in elastic state).
         let m_eff = effective_mass(kin.inv_mass_i, kin.inv_mass_j);
         let mut f_damp = v_zero();
         if p.damping_ratio > R::ZERO && m_eff > R::ZERO {
@@ -424,13 +465,20 @@ impl<R: Real> Bond<R> {
             let c_s = R::TWO * p.damping_ratio * (ks * area * m_eff).max(R::ZERO).sqrt();
             f_damp = v_add(v_scale(n, c_n * v_n), v_scale(v_s, c_s));
         }
+        let i_eff = effective_mass(kin.inv_inertia_i, kin.inv_inertia_j);
+        let mut m_damp = v_zero();
+        if p.damping_ratio > R::ZERO && i_eff > R::ZERO {
+            let c_b = R::TWO * p.damping_ratio * (kn * inertia * i_eff).max(R::ZERO).sqrt();
+            let c_t = R::TWO * p.damping_ratio * (ks * polar * i_eff).max(R::ZERO).sqrt();
+            m_damp = v_add(v_scale(n, c_t * omega_n), v_scale(omega_b, c_b));
+        }
 
         // 7. Assemble loads (Newton's 3rd law; angular momentum conserved exactly).
         let mut force_i = v_add(v_add(v_scale(n, self.force_n), self.force_s), f_damp);
         if z_locked_2d {
             force_i[2] = R::ZERO;
         }
-        let bond_moment = v_add(v_scale(n, self.moment_t), self.moment_b);
+        let bond_moment = v_add(v_add(v_scale(n, self.moment_t), self.moment_b), m_damp);
         let lever = v_cross(half_d, force_i);
         let mut torque_i = v_add(lever, bond_moment);
         let mut torque_j = v_sub(lever, bond_moment);
@@ -459,7 +507,69 @@ impl<R: Real> BondSystem<R> {
             mode,
             bonds: Vec::new(),
             last_scale: R::ONE,
+            plasticity_enabled: true,
+            bonded_pairs: std::collections::HashSet::new(),
         }
+    }
+
+    /// Zero all stored elastic/plastic bond loads (used before stiffness ramp from rest).
+    pub fn reset_loads(&mut self) {
+        for bond in self.bonds.iter_mut() {
+            bond.force_n = R::ZERO;
+            bond.force_s = v_zero();
+            bond.moment_t = R::ZERO;
+            bond.moment_b = v_zero();
+            bond.plastic_bend = R::ZERO;
+            bond.yielded = false;
+        }
+    }
+
+    /// Bond translational and rotational critical time step (at current world.stiffness_scale).
+    pub fn critical_dt_f64(&self, world: &World<R>) -> f64 {
+        if self.mode != DuctileMode::Bonded || self.bonds.is_empty() {
+            return f64::INFINITY;
+        }
+        let n = world.len();
+        let s = world.stiffness_scale.to_f64().max(1e-12);
+        let mut deg = vec![0usize; n];
+        for b in &self.bonds {
+            if b.intact && b.i < n && b.j < n {
+                deg[b.i] += 1;
+                deg[b.j] += 1;
+            }
+        }
+        let mut dt = f64::INFINITY;
+        for b in &self.bonds {
+            if !b.intact || b.i >= n || b.j >= n {
+                continue;
+            }
+            let kn = b.params.normal_stiffness.to_f64() * s;
+            let ks = b.params.shear_stiffness.to_f64() * s;
+            let area = b.area().to_f64();
+            let inertia = b.moment_of_inertia().to_f64();
+            let polar = b.polar_moment().to_f64();
+            let l_b = b.rest_length.to_f64();
+            let k_trans = kn.max(ks) * area;
+            let k_rot = (kn * inertia + ks * area * 0.25 * l_b * l_b).max(ks * polar);
+            for &idx in &[b.i, b.j] {
+                let z = (deg[idx].max(1)) as f64;
+                let inv_m = world.inv_mass.get(idx).map_or(0.0, |v| v.to_f64());
+                let inv_i = world.inv_inertia.get(idx).map_or(0.0, |v| v.to_f64());
+                if k_trans > 0.0 && inv_m > 0.0 {
+                    let dt_t = 2.0 / (z * k_trans * inv_m).sqrt();
+                    if dt_t.is_finite() && dt_t < dt {
+                        dt = dt_t;
+                    }
+                }
+                if k_rot > 0.0 && inv_i > 0.0 {
+                    let dt_r = 2.0 / (z * k_rot * inv_i).sqrt();
+                    if dt_r.is_finite() && dt_r < dt {
+                        dt = dt_r;
+                    }
+                }
+            }
+        }
+        dt
     }
 
     /// Add a bond between spheres `i` and `j`. The rest length is the current
@@ -485,6 +595,7 @@ impl<R: Real> BondSystem<R> {
         let rest = v_norm(d);
         let rb = params.radius_multiplier * world.radius[i].min(world.radius[j]);
         self.bonds.push(Bond::new(i, j, cluster_id, rest, rb, params));
+        self.bonded_pairs.insert((i.min(j), i.max(j)));
         self.bonds.len() - 1
     }
 
@@ -522,6 +633,7 @@ impl<R: Real> BondSystem<R> {
                 if dist <= limit {
                     let rb = params.radius_multiplier * world.radius[a].min(world.radius[b]);
                     self.bonds.push(Bond::new(a, b, cluster_id, dist, rb, params));
+                    self.bonded_pairs.insert((a.min(b), a.max(b)));
                     added += 1;
                 }
             }
@@ -539,18 +651,8 @@ impl<R: Real> BondSystem<R> {
         let z2d = is_z_locked_2d(&world.container);
         let s = world.stiffness_scale;
         let n = world.len();
-        // Stored bond loads are absolute (include the scale at accumulation time). When the
-        // global stiffness scale changes (softened settling ramp), rescale them so the bond
-        // strain state stays continuous and scaled strength limits are not falsely exceeded.
-        if s != self.last_scale && self.last_scale > R::ZERO && s > R::ZERO {
-            let f = s / self.last_scale;
-            for bond in self.bonds.iter_mut() {
-                bond.force_n = bond.force_n * f;
-                bond.force_s = v_scale(bond.force_s, f);
-                bond.moment_t = bond.moment_t * f;
-                bond.moment_b = v_scale(bond.moment_b, f);
-            }
-        }
+        // Keep stored bond loads continuous when stiffness_scale ramps (never multiply residual
+        // settling loads by s/last_scale, which injects artificial elastic energy).
         self.last_scale = s;
 
         for bond in self.bonds.iter_mut() {
@@ -579,12 +681,16 @@ impl<R: Real> BondSystem<R> {
                 omega_j: world.omega[j],
                 inv_mass_i: world.inv_mass.get(i).copied().unwrap_or(R::ZERO),
                 inv_mass_j: world.inv_mass.get(j).copied().unwrap_or(R::ZERO),
+                inv_inertia_i: world.inv_inertia.get(i).copied().unwrap_or(R::ZERO),
+                inv_inertia_j: world.inv_inertia.get(j).copied().unwrap_or(R::ZERO),
             };
-            if let Some(load) = bond.update(&kin, dt, s, z2d) {
+            if let Some(load) = bond.update_with_plasticity(&kin, dt, s, z2d, self.plasticity_enabled) {
                 world.force[i] = v_add(world.force[i], load.force_i);
                 world.force[j] = v_sub(world.force[j], load.force_i);
                 world.torque[i] = v_add(world.torque[i], load.torque_i);
                 world.torque[j] = v_add(world.torque[j], load.torque_j);
+            } else if !bond.intact {
+                self.bonded_pairs.remove(&(i.min(j), i.max(j)));
             }
         }
     }
@@ -603,6 +709,9 @@ impl<R: Real> BondSystem<R> {
 
     /// True if an *intact* bond joins `i` and `j` (order does not matter).
     pub fn is_bonded_pair(&self, i: usize, j: usize) -> bool {
+        if !self.bonded_pairs.is_empty() {
+            return self.bonded_pairs.contains(&(i.min(j), i.max(j)));
+        }
         self.bonds.iter().any(|b| b.intact && b.connects(i, j))
     }
 }
@@ -632,6 +741,8 @@ mod tests {
             omega_j,
             inv_mass_i: 1.0,
             inv_mass_j: 1.0,
+            inv_inertia_i: 1.0,
+            inv_inertia_j: 1.0,
         }
     }
 
@@ -809,6 +920,8 @@ mod tests {
                     omega_j: w[j],
                     inv_mass_i: inv_m[i],
                     inv_mass_j: inv_m[j],
+                    inv_inertia_i: inv_i[i],
+                    inv_inertia_j: inv_i[j],
                 };
                 if let Some(l) = b.update(&k, dt, 1.0, true) {
                     f[i] = v_add(f[i], l.force_i);

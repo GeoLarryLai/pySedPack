@@ -32,6 +32,24 @@ N_SEGMENTS = N_STATIONS - 1            # 8 convex prism segments
 # Hexagonal mica flake width & thickness profiles across the 9 stations (u in [0, 1])
 _WIDTH_PROFILE = np.array([0.46, 0.78, 0.96, 1.00, 1.00, 1.00, 0.96, 0.78, 0.46], dtype=np.float64)
 _THICK_PROFILE = np.array([0.78, 0.94, 1.00, 1.00, 1.00, 1.00, 1.00, 0.94, 0.78], dtype=np.float64)
+_GRID_WIDTH_TAPER = np.array([0.72, 0.92, 1.00, 1.00, 1.00, 1.00, 1.00, 0.92, 0.72], dtype=np.float64)
+
+
+def _parse_periodic_axes(periodic: bool | str | tuple[bool, bool]) -> tuple[bool, bool]:
+    """Return (periodic_x, periodic_y) matching Rust ContainerShape::periodic_axes()."""
+    if isinstance(periodic, tuple) and len(periodic) == 2:
+        return bool(periodic[0]), bool(periodic[1])
+    if isinstance(periodic, str):
+        lat = periodic.strip().lower()
+        if lat in ("periodic", "periodic_xy"):
+            return True, True
+        if lat == "periodic_x":
+            return True, False
+        if lat == "periodic_y":
+            return False, True
+        return False, False
+    p = bool(periodic)
+    return p, p
 
 
 def _build_bent_plate_topology() -> tuple[list[int], list[list[int]]]:
@@ -102,6 +120,7 @@ class BentPlateSpec:
     flatten: bool = False
     yield_mpa: float = 10.0
     solid_vol_m3: float = 0.0
+    sub_radius_m: float = 0.0
 
 
 def build_bend_plate_skeleton(
@@ -111,24 +130,31 @@ def build_bend_plate_skeleton(
     center_dim: tuple[float, float, float],
     l0_m: float,
 ) -> tuple[list[tuple[float, float, float]], float, dict[str, Any]]:
-    """Create 5-node spine offsets and sub-sphere radius for a bendable platy grain.
+    """Create a 3x5 (15-node) 2D bonded plate grid matching 100% of true grain solid volume.
 
+    Nodes are ordered row-major (row in {0, 1, 2} across width, col in {0..4} along length),
+    so row 1 (indices 5..9) is the 5-station center spine and rows 0 & 2 guard lateral width.
     Returns (world_centers_dim, sub_radius_dim, geom_info_m).
     """
-    ar = float(np.clip(aspect_ratio if aspect_ratio and aspect_ratio > 1.2 else 5.0, 2.0, 8.0))
     d_m = d_um * 1e-6
     r_eq_m = 0.5 * d_m
     solid_vol_m3 = (math.pi / 6.0) * (d_m ** 3)
 
-    # Plate dimensions preserving grain volume: V ~ 0.66 * L * W * T with W = 0.78 L, T = L / AR
-    length_m = d_m * ((0.793 * ar) ** (1.0 / 3.0))
-    width_m = 0.78 * length_m
-    thickness_m = length_m / ar
+    # Exact union volume of 3x5 orthogonal grid with spacing s = gamma * r_sub (gamma = 1.75):
+    # sqrt(2)*gamma = 2.475 > 2 => zero diagonal/triple overlaps; 22 orthogonal lens overlaps.
+    gamma = 1.75
+    n_nodes = 15.0
+    n_edges = 22.0
+    c_union = n_nodes * (4.0 / 3.0) * math.pi - n_edges * (math.pi / 12.0) * (4.0 + gamma) * ((2.0 - gamma) ** 2)
+    r_sub_m = (solid_vol_m3 / c_union) ** (1.0 / 3.0)
+    spacing_m = gamma * r_sub_m
 
-    # 5 spine nodes with slight overlap (spacing ~ 1.88 * r_sub) so add_cluster_chain links 0-1-2-3-4
-    r_sub_m = max(0.52 * thickness_m, 0.165 * d_m)
-    spacing_m = 2.02 * r_sub_m
+    length_m = 4.0 * spacing_m + 2.0 * r_sub_m   # 9.0 * r_sub ~ 1.845 d
+    width_m = 2.0 * spacing_m + 2.0 * r_sub_m    # 5.5 * r_sub ~ 1.128 d
+    thickness_m = 2.0 * r_sub_m                  # 2.0 * r_sub ~ 0.410 d
+
     local_u = np.array([-2.0, -1.0, 0.0, 1.0, 2.0], dtype=np.float64) * spacing_m
+    local_v = np.array([-1.0, 0.0, 1.0], dtype=np.float64) * spacing_m
 
     t0 = quat_rotate_vec(quat, np.array([1.0, 0.0, 0.0], dtype=np.float64))
     b0 = quat_rotate_vec(quat, np.array([0.0, 1.0, 0.0], dtype=np.float64))
@@ -136,15 +162,17 @@ def build_bend_plate_skeleton(
 
     cx, cy, cz = center_dim
     centers_dim: list[tuple[float, float, float]] = []
-    for u in local_u:
-        off_dim = (t0 * u) / l0_m
-        centers_dim.append((cx + float(off_dim[0]), cy + float(off_dim[1]), cz + float(off_dim[2])))
+    for v in local_v:
+        for u in local_u:
+            off_dim = (t0 * u + b0 * v) / l0_m
+            centers_dim.append((cx + float(off_dim[0]), cy + float(off_dim[1]), cz + float(off_dim[2])))
 
     info = {
         "eq_radius_m": r_eq_m,
         "length_m": length_m,
         "width_m": width_m,
         "thickness_m": thickness_m,
+        "sub_radius_m": r_sub_m,
         "init_binormal": b0,
         "solid_vol_m3": solid_vol_m3,
     }
@@ -155,19 +183,21 @@ def _unwrap_periodic_chain(
     nodes_m: np.ndarray,
     w_m: float,
     d_m: float,
-    periodic: bool,
+    periodic: bool | str | tuple[bool, bool],
 ) -> np.ndarray:
-    """Wrap center node into [0, W) x [0, D) and unwrap neighbor nodes relative to it."""
+    """Wrap center node into [0, W) x [0, D) and unwrap all nodes relative to it on periodic axes only."""
     pts = nodes_m.copy()
-    if not periodic:
+    per_x, per_y = _parse_periodic_axes(periodic)
+    if not per_x and not per_y:
         return pts
-    mid = pts[2].copy()
-    if w_m > 0.0:
+    mid_idx = 7 if pts.shape[0] == 15 else (pts.shape[0] // 2)
+    mid = pts[mid_idx].copy()
+    if per_x and w_m > 0.0:
         mid_w = mid[0] % w_m
         dx = pts[:, 0] - mid[0]
         dx -= w_m * np.round(dx / w_m)
         pts[:, 0] = mid_w + dx
-    if d_m > 0.0:
+    if per_y and d_m > 0.0:
         mid_d = mid[1] % d_m
         dy = pts[:, 1] - mid[1]
         dy -= d_m * np.round(dy / d_m)
@@ -215,14 +245,18 @@ def reconstruct_bent_plate_mesh(
     *,
     w_m: float,
     d_m: float,
-    periodic: bool,
+    periodic: bool | str | tuple[bool, bool],
+    platen_z_m: Optional[float] = None,
 ) -> tuple[np.ndarray, float]:
-    """Reconstruct a 36-vertex continuous hexagonal bent plate from its 5 spine nodes.
+    """Reconstruct a 36-vertex continuous hexagonal bent plate from its 3x5 grid (or 5-node spine).
 
-    Updates spec.prev_binormal in place for temporal frame continuity and
-    returns (verts_m [36, 3], bend_angle_deg).
+    For 15-node (3x5) plates, every vertex is bounded within the DEM sub-sphere contact
+    envelope, guaranteeing zero floor/platen penetration.
+    Updates spec.prev_binormal in place and returns (verts_m [36, 3], bend_angle_deg).
     """
-    pts = _unwrap_periodic_chain(np.asarray(nodes_m, dtype=np.float64), w_m, d_m, periodic)
+    pts_all = _unwrap_periodic_chain(np.asarray(nodes_m, dtype=np.float64), w_m, d_m, periodic)
+    is_grid = pts_all.shape[0] == 15
+    pts = pts_all[5:10] if is_grid else pts_all[:5]
 
     chords = np.diff(pts, axis=0)
     cnorms = np.linalg.norm(chords, axis=1, keepdims=True)
@@ -235,7 +269,8 @@ def reconstruct_bent_plate_mesh(
         hinge_sum_deg += math.degrees(math.acos(c_h))
     bend_angle_deg = max(end_angle_deg, hinge_sum_deg)
 
-    tip_ext = 0.11 * spec.length_m
+    r_sub = spec.sub_radius_m if spec.sub_radius_m > 0.0 else (0.5 * spec.thickness_m)
+    tip_ext = (0.62 * r_sub) if is_grid else (0.11 * spec.length_m)
     spine = _catmull_rom_9(pts, tip_ext)
 
     tangents = np.zeros_like(spine)
@@ -245,45 +280,67 @@ def reconstruct_bent_plate_mesh(
     tnorm = np.linalg.norm(tangents, axis=1, keepdims=True)
     tangents = tangents / np.maximum(tnorm, 1e-12)
 
-    t_mid = tangents[N_STATIONS // 2]
-    b_ref = spec.prev_binormal - np.dot(spec.prev_binormal, t_mid) * t_mid
-    bn = float(np.linalg.norm(b_ref))
-    if bn < 1e-6:
-        arb = np.array([0.0, 0.0, 1.0]) if abs(t_mid[2]) < 0.9 else np.array([1.0, 0.0, 0.0])
-        b_ref = np.cross(t_mid, arb)
-        bn = float(np.linalg.norm(b_ref))
-    b_mid = b_ref / max(bn, 1e-12)
-
-    bend_axis = np.cross(chords_u[0], chords_u[3])
-    ba_norm = float(np.linalg.norm(bend_axis))
-    if ba_norm > 0.18:
-        ba_u = bend_axis / ba_norm
-        if np.dot(ba_u, b_mid) < 0.0:
-            ba_u = -ba_u
-        blend = min(0.35, 0.5 * ba_norm)
-        b_mid = (1.0 - blend) * b_mid + blend * ba_u
-        b_mid -= np.dot(b_mid, t_mid) * t_mid
-        b_mid /= max(float(np.linalg.norm(b_mid)), 1e-12)
-
-    spec.prev_binormal = b_mid.copy()
-
     binormals = np.zeros_like(spine)
-    binormals[4] = b_mid
-    for k in range(5, N_STATIONS):
-        b = binormals[k - 1] - np.dot(binormals[k - 1], tangents[k]) * tangents[k]
-        binormals[k] = b / max(float(np.linalg.norm(b)), 1e-12)
-    for k in range(3, -1, -1):
-        b = binormals[k + 1] - np.dot(binormals[k + 1], tangents[k]) * tangents[k]
-        binormals[k] = b / max(float(np.linalg.norm(b)), 1e-12)
+    hw_stations = np.zeros(N_STATIONS, dtype=np.float64)
+    if is_grid:
+        row_lo = pts_all[0:5]
+        row_hi = pts_all[10:15]
+        span5 = row_hi - row_lo
+        hw5 = 0.5 * np.linalg.norm(span5, axis=1) + 0.70 * r_sub
+        # Interpolate 5-station binormals and half-widths to the 9 Catmull-Rom stations
+        for s in range(N_STATIONS):
+            u = 0.5 * s
+            k0 = min(int(math.floor(u)), 3)
+            frac = u - k0
+            b_raw = (1.0 - frac) * span5[k0] + frac * span5[k0 + 1]
+            b_raw = b_raw - np.dot(b_raw, tangents[s]) * tangents[s]
+            bn = float(np.linalg.norm(b_raw))
+            if bn < 1e-9:
+                b_raw = spec.prev_binormal - np.dot(spec.prev_binormal, tangents[s]) * tangents[s]
+                bn = float(np.linalg.norm(b_raw))
+            binormals[s] = b_raw / max(bn, 1e-12)
+            hw_stations[s] = ((1.0 - frac) * hw5[k0] + frac * hw5[k0 + 1]) * _GRID_WIDTH_TAPER[s]
+        spec.prev_binormal = binormals[4].copy()
+    else:
+        t_mid = tangents[N_STATIONS // 2]
+        b_ref = spec.prev_binormal - np.dot(spec.prev_binormal, t_mid) * t_mid
+        bn = float(np.linalg.norm(b_ref))
+        if bn < 1e-6:
+            arb = np.array([0.0, 0.0, 1.0]) if abs(t_mid[2]) < 0.9 else np.array([1.0, 0.0, 0.0])
+            b_ref = np.cross(t_mid, arb)
+            bn = float(np.linalg.norm(b_ref))
+        b_mid = b_ref / max(bn, 1e-12)
+
+        bend_axis = np.cross(chords_u[0], chords_u[3])
+        ba_norm = float(np.linalg.norm(bend_axis))
+        if ba_norm > 0.18:
+            ba_u = bend_axis / ba_norm
+            if np.dot(ba_u, b_mid) < 0.0:
+                ba_u = -ba_u
+            blend = min(0.35, 0.5 * ba_norm)
+            b_mid = (1.0 - blend) * b_mid + blend * ba_u
+            b_mid -= np.dot(b_mid, t_mid) * t_mid
+            b_mid /= max(float(np.linalg.norm(b_mid)), 1e-12)
+
+        spec.prev_binormal = b_mid.copy()
+        binormals[4] = b_mid
+        for k in range(5, N_STATIONS):
+            b = binormals[k - 1] - np.dot(binormals[k - 1], tangents[k]) * tangents[k]
+            binormals[k] = b / max(float(np.linalg.norm(b)), 1e-12)
+        for k in range(3, -1, -1):
+            b = binormals[k + 1] - np.dot(binormals[k + 1], tangents[k]) * tangents[k]
+            binormals[k] = b / max(float(np.linalg.norm(b)), 1e-12)
+        hw_stations[:] = 0.5 * spec.width_m * _WIDTH_PROFILE
 
     normals = np.cross(tangents, binormals)
     nnorm = np.linalg.norm(normals, axis=1, keepdims=True)
     normals = normals / np.maximum(nnorm, 1e-12)
 
     verts = np.zeros((VERTS_PER_BENT_PLATE, 3), dtype=np.float64)
+    ht_base = (0.90 * r_sub) if is_grid else (0.5 * spec.thickness_m)
     for s in range(N_STATIONS):
-        hw = 0.5 * spec.width_m * _WIDTH_PROFILE[s]
-        ht = 0.5 * spec.thickness_m * _THICK_PROFILE[s]
+        hw = hw_stations[s]
+        ht = ht_base * _THICK_PROFILE[s]
         p_s = spine[s]
         b_s = binormals[s] * hw
         n_s = normals[s] * ht
@@ -292,6 +349,11 @@ def reconstruct_bent_plate_mesh(
         verts[o + 1] = p_s - b_s + n_s
         verts[o + 2] = p_s - b_s - n_s
         verts[o + 3] = p_s + b_s - n_s
+
+    # Enforce physical floor & platen bounds
+    verts[:, 2] = np.maximum(verts[:, 2], 0.0)
+    if platen_z_m is not None and math.isfinite(platen_z_m):
+        verts[:, 2] = np.minimum(verts[:, 2], float(platen_z_m))
 
     return verts, bend_angle_deg
 
@@ -307,11 +369,12 @@ class FlatteningTracker:
         pinches bent-plate vertices where rigid quartz presses into the plate.
     """
 
-    def __init__(self, w_m: float, d_m: float, h_m: float, periodic: bool) -> None:
+    def __init__(self, w_m: float, d_m: float, h_m: float, periodic: bool | str | tuple[bool, bool]) -> None:
         self.w_m = float(w_m)
         self.d_m = float(d_m)
         self.h_m = float(h_m)
-        self.periodic = bool(periodic)
+        self.periodic_x, self.periodic_y = _parse_periodic_axes(periodic)
+        self.periodic = self.periodic_x or self.periodic_y
         self._poly_local: dict[int, np.ndarray] = {}
         self._poly_init_r: dict[int, np.ndarray] = {}
         self.last_mean_indent_ratio: float = 0.0
@@ -378,11 +441,10 @@ class FlatteningTracker:
 
             if drive > 0.01:
                 diff_all = obs_c - cj
-                if self.periodic:
-                    if self.w_m > 0.0:
-                        diff_all[:, 0] -= self.w_m * np.round(diff_all[:, 0] / self.w_m)
-                    if self.d_m > 0.0:
-                        diff_all[:, 1] -= self.d_m * np.round(diff_all[:, 1] / self.d_m)
+                if self.periodic_x and self.w_m > 0.0:
+                    diff_all[:, 0] -= self.w_m * np.round(diff_all[:, 0] / self.w_m)
+                if self.periodic_y and self.d_m > 0.0:
+                    diff_all[:, 1] -= self.d_m * np.round(diff_all[:, 1] / self.d_m)
                 dists = np.linalg.norm(diff_all, axis=1)
                 reach = rj * 1.45 + obs_r * 1.15
                 nbrs = np.where((dists > 1e-9) & (dists < reach))[0]
@@ -470,11 +532,10 @@ class FlatteningTracker:
         v = verts_m.copy()
         center = np.mean(v, axis=0)
         diff = rigid_centers_m - center
-        if self.periodic:
-            if self.w_m > 0.0:
-                diff[:, 0] -= self.w_m * np.round(diff[:, 0] / self.w_m)
-            if self.d_m > 0.0:
-                diff[:, 1] -= self.d_m * np.round(diff[:, 1] / self.d_m)
+        if self.periodic_x and self.w_m > 0.0:
+            diff[:, 0] -= self.w_m * np.round(diff[:, 0] / self.w_m)
+        if self.periodic_y and self.d_m > 0.0:
+            diff[:, 1] -= self.d_m * np.round(diff[:, 1] / self.d_m)
         dists = np.linalg.norm(diff, axis=1)
         reach = 0.70 * spec.length_m + rigid_radii_m
         nbrs = np.where((dists > 1e-9) & (dists < reach))[0]

@@ -80,6 +80,23 @@
         </table>
       </div>
       <div class="summary-grid" id="grainsFluidSummary"></div>
+      <div class="mip" id="mipPanel">
+        <div class="mip-head">
+          <span class="mip-title">Model Input Preview</span>
+          <div class="mip-export">
+            <select id="mipScope" title="Export scope">
+              <option value="all" selected>All (2&#215;2)</option>
+              <option value="gsd">GSD</option>
+              <option value="minerals">Minerals</option>
+              <option value="fluid">Fluid</option>
+              <option value="box">Box</option>
+            </select>
+            <button type="button" id="mipPngBtn" title="Export preview as 300 DPI PNG">PNG (300 DPI)</button>
+            <button type="button" id="mipSvgBtn" title="Export preview as vector SVG">SVG</button>
+          </div>
+        </div>
+        <svg id="mipSvg" class="mip-svg" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Model input preview"></svg>
+      </div>
     </div>
   </section>
 
@@ -134,7 +151,7 @@
   <!-- Tab 5: Visual (Final Tab — Zero-Lag 3D Playback & MP4 Export) -->
   <section id="viewVisual" class="tab-view" hidden>
     <div class="vis-layout">
-      <div class="vis-top">
+      <div class="vis-top lay-3d" id="visTop">
         <div class="vis-stage" id="visStage">
           <canvas id="visCanvas3d"></canvas>
           <canvas id="visCanvas2dFull" hidden></canvas>
@@ -153,6 +170,23 @@
             <button type="button" id="visTopCam">Top</button>
           </div>
           <div id="visEmpty" class="vis-empty">Run a simulation in Step 3 to play back the 3D sediment pack.</div>
+        </div>
+
+        <!-- Concept B middle column: stacked 2D vertical + horizontal thin sections -->
+        <div class="vis-mid-col" id="visMidCol" hidden>
+          <div class="mini-panel" id="miniSlicePanel">
+            <div class="mini-head"><span id="miniSliceTitle">Vertical</span><span id="miniSliceLabel" class="mute">Y = 50%</span></div>
+            <div class="mini-canvas-wrap"><canvas id="visMiniSlice" width="360" height="240"></canvas></div>
+          </div>
+          <div class="mini-panel" id="miniHorizPanel">
+            <div class="mini-head"><span id="miniHorizTitle">Horizontal</span><span id="miniHorizLabel" class="mute"></span></div>
+            <div class="mini-canvas-wrap"><canvas id="visMiniHoriz" width="360" height="240"></canvas></div>
+          </div>
+        </div>
+
+        <!-- Concept B right column: 5 full-height stacked monitoring curves -->
+        <div class="mini-panel vis-curves-col" id="miniCurvesPanel" hidden>
+          <div class="mini-canvas-wrap"><canvas id="visMiniCurves" width="720" height="640"></canvas></div>
         </div>
       </div>
 
@@ -175,17 +209,6 @@
         <div class="pb-readout" id="pbReadout">0.000 s</div>
       </div>
 
-      <!-- Optional bottom synced 2D slice + live monitoring curves (hidden in default 3D-only mode) -->
-      <div class="vis-bottom-strip" id="visBottomStrip" hidden>
-        <div class="mini-panel" id="miniSlicePanel">
-          <div class="mini-head"><span>Live 2D Thin Section</span><span id="miniSliceLabel" class="mute">y = 50%</span></div>
-          <div class="mini-canvas-wrap"><canvas id="visMiniSlice" width="360" height="240"></canvas></div>
-        </div>
-        <div class="mini-panel grow" id="miniCurvesPanel">
-          <div class="mini-head"><span>Live Monitoring Curves</span><span id="miniCurveLabel" class="mute"></span></div>
-          <div class="mini-canvas-wrap"><canvas id="visMiniCurves" width="720" height="240"></canvas></div>
-        </div>
-      </div>
     </div>
   </section>
 </main>
@@ -311,11 +334,17 @@
         <label class="chk"><input type="checkbox" id="expScaleBar" checked> Scale bar</label>
         <label class="chk"><input type="checkbox" id="expTimeBadge" checked> Time &amp; stage</label>
         <label class="chk"><input type="checkbox" id="expSliceLine" checked> 2D slice line</label>
+      <div class="row"><label>Slice thickness (mm)</label><input id="expSliceThick" type="number" min="0" max="1" step="0.01" value="0.03" style="width:64px"></div>
       </div>
     </div>
   </div>
   <div class="exp-foot">
     <button type="button" id="expDoneBtn">Done</button>
+    <span class="exp-still-group">
+      <button type="button" id="expPngBtn" title="Current frame as 300 DPI figure">PNG (300 DPI)</button>
+      <button type="button" id="expSvgBtn" title="Current frame as editable vector figure">SVG (Vector)</button>
+      <button type="button" id="expCsvBtn" title="All frames, 5 metric families">CSV (5 Metrics)</button>
+    </span>
     <button type="button" id="expRunNowBtn" class="main" style="width:auto;padding:6px 16px">Export MP4</button>
   </div>
 </div>

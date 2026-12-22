@@ -4,6 +4,7 @@
 
 import { TimelineEditor } from "./timeline.js";
 import { VisualPlayer } from "./viewer3d.js";
+import { buildPreviewInner, buildExportSvg, svgToPngBlob, downloadBlob } from "./input_preview.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -59,6 +60,7 @@ let busy = false;
 let activeJobId = null;
 let sliceAxis = "y";
 let sliceFrac = 0.5;
+let sliceThicknessMm = 0.03;
 let lastExportResult = null;
 let _configQueue = Promise.resolve();
 const exportOpts = {
@@ -80,6 +82,7 @@ const exportOpts = {
   show_scale_bar: true,
   show_time_badge: true,
   show_slice_line: true,
+  slice_thickness_mm: 0.03,
 };
 
 function toast(msg, err = false) {
@@ -234,13 +237,16 @@ const player = new VisualPlayer({
   isoCam: $("visIsoCam"),
   frontCam: $("visFrontCam"),
   topCam: $("visTopCam"),
-  bottomStrip: $("visBottomStrip"),
+  top: $("visTop"),
+  midCol: $("visMidCol"),
   miniSlicePanel: $("miniSlicePanel"),
   miniCurvesPanel: $("miniCurvesPanel"),
   miniSlice: $("visMiniSlice"),
+  miniSliceTitle: $("miniSliceTitle"),
   miniSliceLabel: $("miniSliceLabel"),
+  miniHoriz: $("visMiniHoriz"),
+  miniHorizLabel: $("miniHorizLabel"),
   miniCurves: $("visMiniCurves"),
-  miniCurveLabel: $("miniCurveLabel"),
 });
 
 function hasRun() {
@@ -383,7 +389,89 @@ function renderGrainsView() {
     <div class="sum-card"><b>Ambient Fluid</b><div>${fl.preset} · ${fl.flow} (${Number(fl.velocity_m_s).toFixed(2)} m/s)</div></div>
   `;
   $("helpBar").textContent = "Edit grain populations in the table and fluid/deposition settings on the right.";
+  renderInputPreview();
 }
+
+
+/* ---------- Tab 2: Model Input Preview (client-side SVG) ---------- */
+let mipLastCfg = null;
+
+// Merge live (not yet committed) DOM values so the preview follows typing instantly.
+function liveInputConfig() {
+  const cfg = structuredClone(ST.config);
+  const rows = document.querySelectorAll("#grainsTbody tr");
+  rows.forEach((tr, idx) => {
+    const g = cfg.grains[idx];
+    if (!g) return;
+    tr.querySelectorAll("input[data-k],select[data-k]").forEach((inp) => {
+      const k = inp.dataset.k;
+      if (inp.type === "checkbox") g[k] = inp.checked;
+      else if (["fraction", "d50_um", "sorting_phi"].includes(k)) {
+        const v = parseFloat(inp.value);
+        if (Number.isFinite(v)) g[k] = v;
+      } else if (k === "yield_mpa") g[k] = inp.value === "" ? null : parseFloat(inp.value);
+      else g[k] = inp.value;
+    });
+  });
+  const val = (id) => { const el = document.getElementById(id); return el ? el.value : undefined; };
+  const fl = cfg.fluid;
+  if (document.getElementById("fPreset")) {
+    fl.preset = val("fPreset");
+    fl.enabled = fl.preset !== "vacuum";
+    if (val("fFlow") !== undefined) fl.flow = val("fFlow");
+    const v = parseFloat(val("fVel"));
+    if (Number.isFinite(v)) fl.velocity_m_s = Math.max(0, v);
+    const t = parseFloat(val("fTemp"));
+    if (Number.isFinite(t)) fl.temperature_c = t;
+    if (val("gDist") !== undefined) cfg.timeline.settling.distribution_mode = val("gDist");
+  }
+  return cfg;
+}
+
+function renderInputPreview(live = false) {
+  const svg = $("mipSvg");
+  if (!svg || !ST) return;
+  const cfg = live ? liveInputConfig() : ST.config;
+  mipLastCfg = cfg;
+  const inner = buildPreviewInner(cfg);
+  svg.setAttribute("viewBox", `0 0 ${inner.w} ${inner.h}`);
+  svg.innerHTML = inner.markup;
+}
+
+const mipLiveHandler = (e) => {
+  if (curStep !== 1 || !ST) return;
+  const t = e.target;
+  if (!(t instanceof Element)) return;
+  if (t.closest("#grainsTbody") || t.closest("#stepBody")) renderInputPreview(true);
+};
+document.addEventListener("input", mipLiveHandler);
+document.addEventListener("change", mipLiveHandler);
+
+function mipExportMeta() {
+  const label = (ST?.doc_label || "").replace(/^Preset:\s*/, "");
+  return { title: "pySedPack · Model Input Preview", right: label };
+}
+
+$("mipSvgBtn").onclick = () => {
+  if (!ST) return;
+  const scope = $("mipScope").value;
+  const cfg = mipLastCfg || ST.config;
+  const out = buildExportSvg(cfg, scope, mipExportMeta());
+  downloadBlob(new Blob([out.svg], { type: "image/svg+xml;charset=utf-8" }), `pysedpack_input_preview_${scope}.svg`);
+};
+
+$("mipPngBtn").onclick = async () => {
+  if (!ST) return;
+  const scope = $("mipScope").value;
+  const cfg = mipLastCfg || ST.config;
+  const out = buildExportSvg(cfg, scope, mipExportMeta());
+  try {
+    const blob = await svgToPngBlob(out.svg, out.w, out.h, scope === "all" ? 2880 : 1608, 300);
+    downloadBlob(blob, `pysedpack_input_preview_${scope}.png`);
+  } catch (err) {
+    toast("PNG export failed: " + err.message, true);
+  }
+};
 
 /* ---------- Tab 4: Thin Section & Poro-Perm ---------- */
 function renderAnalysisView() {
@@ -410,7 +498,7 @@ function renderAnalysisView() {
   const ts = Date.now();
   if (mplOk) {
     $("thinMeta").textContent = `axis = ${sliceAxis}, pos = ${Math.round(sliceFrac * 100)}%`;
-    $("thinSectionImg").src = `/api/thin-section.png?axis=${sliceAxis}&pos_frac=${sliceFrac}&t=${ts}`;
+    $("thinSectionImg").src = `/api/thin-section.png?axis=${sliceAxis}&pos_frac=${sliceFrac}&thickness_mm=${sliceThicknessMm}&t=${ts}`;
     $("thinSectionImg").hidden = false;
     if (ST.run.has_compaction) {
       $("compMeta").textContent = "vs Paxton (2002)";
@@ -650,6 +738,7 @@ function renderSidePanel() {
       <h3>Thin-Section Slice</h3>
       <div class="row"><label>Slice axis</label><select id="aAxis">${["x","y","z"].map((a)=>`<option value="${a}" ${sliceAxis===a?"selected":""}>${a.toUpperCase()}</option>`).join("")}</select></div>
       <div class="row"><label>Position</label><input id="aPos" type="range" min="0.1" max="0.9" step="0.05" value="${sliceFrac}"><span class="mute">${Math.round(sliceFrac*100)}%</span></div>
+      <div class="row"><label>Thickness (mm)</label><input id="aThick" type="number" min="0" max="1" step="0.01" value="${sliceThicknessMm}"></div>
       <h3>Permeability</h3>
       <div class="card ${pnmCap.ok ? "" : "disabled-feature"}">
         <label class="chk"><input type="checkbox" id="aPnm" ${pnmCap.ok ? "" : "disabled"}> Pore Network Model (PNM) <button type="button" class="qbtn" data-help="pnm">?</button></label>
@@ -662,6 +751,13 @@ function renderSidePanel() {
     `;
     $("aAxis").onchange = (e) => { sliceAxis = e.target.value; renderAnalysisView(); };
     $("aPos").oninput = (e) => { sliceFrac = Number(e.target.value); renderAnalysisView(); renderSidePanel(); };
+    $("aThick").onchange = (e) => {
+      const v = Number(e.target.value);
+      sliceThicknessMm = Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : 0.03;
+      e.target.value = String(sliceThicknessMm);
+      exportOpts.slice_thickness_mm = sliceThicknessMm;
+      renderAnalysisView();
+    };
     $("aRecompute").onclick = async () => {
       const usePnm = Boolean($("aPnm")?.checked);
       ST.poroperm = await api("POST", "/api/poroperm", { use_pnm: usePnm });
@@ -671,7 +767,7 @@ function renderSidePanel() {
     $("expCsv").onclick = () => triggerDownload("/api/export/csv", "pysedpack_timeseries.csv");
     $("expVtp").onclick = () => triggerDownload("/api/export/vtp", "pysedpack_pack.vtp");
     $("expSed").onclick = () => triggerDownload("/api/export/sedpack", "pysedpack_run.sedpack");
-    $("expPng").onclick = () => window.open(`/api/thin-section.png?axis=${sliceAxis}&pos_frac=${sliceFrac}`, "_blank");
+    $("expPng").onclick = () => window.open(`/api/thin-section.png?axis=${sliceAxis}&pos_frac=${sliceFrac}&thickness_mm=${sliceThicknessMm}`, "_blank");
   } else if (curStep === 4) {
     titleEl.textContent = "5 · Visual";
     const canMp4 = Boolean(ST.capabilities?.matplotlib?.ok && ST.capabilities?.ffmpeg?.ok);
@@ -772,6 +868,7 @@ function syncExportModalFromState() {
   $("expScaleBar").checked = exportOpts.show_scale_bar;
   $("expTimeBadge").checked = exportOpts.show_time_badge;
   $("expSliceLine").checked = exportOpts.show_slice_line;
+  if ($("expSliceThick")) $("expSliceThick").value = String(exportOpts.slice_thickness_mm);
 }
 
 function readExportModalToState() {
@@ -797,6 +894,11 @@ function readExportModalToState() {
   exportOpts.show_scale_bar = $("expScaleBar").checked;
   exportOpts.show_time_badge = $("expTimeBadge").checked;
   exportOpts.show_slice_line = $("expSliceLine").checked;
+  if ($("expSliceThick")) {
+    const tv = Number($("expSliceThick").value);
+    exportOpts.slice_thickness_mm = Number.isFinite(tv) ? Math.min(1, Math.max(0, tv)) : 0.03;
+    sliceThicknessMm = exportOpts.slice_thickness_mm;
+  }
   $("expCombinedRow").hidden = exportOpts.output_mode !== "combined";
   $("expSeparateRow").hidden = exportOpts.output_mode !== "separate";
   $("expCustomCamRow").hidden = exportOpts.camera_preset !== "custom";
@@ -836,10 +938,45 @@ for (const id of [
   "expRes", "expFps", "expPacing", "expMode", "expLayout",
   "expPart3d", "expPart2d", "expPartPlots",
   "expCam", "expAzim", "expElev", "expTurntable",
-  "expTheme", "expColor", "expFlowArrows", "expVibCues", "expBbox", "expScaleBar", "expTimeBadge", "expSliceLine",
+  "expTheme", "expColor", "expFlowArrows", "expVibCues", "expBbox", "expScaleBar", "expTimeBadge", "expSliceLine", "expSliceThick",
 ]) {
   $(id)?.addEventListener("change", readExportModalToState);
 }
+// Current-frame publication figure (Concept B renderer) + 5-metric CSV
+function figureExportUrl(fmt) {
+  const vm = player.opts.viewMode;
+  const show2d = vm === "3d_2d" || vm === "3d_2d_curves";
+  const showPlots = vm === "3d_curves" || vm === "3d_2d_curves";
+  const ang = player.getCameraAngles();
+  const q = new URLSearchParams({
+    frame_idx: String(player.curFrame || 0),
+    format: fmt,
+    dpi: "300",
+    show_2d: String(show2d),
+    show_plots: String(showPlots),
+    elev: String(ang.elev),
+    azim: String(ang.azim),
+    slice_axis: player.opts.sliceAxis,
+    slice_frac: String(player.opts.sliceFrac),
+    slice_thickness_mm: String(sliceThicknessMm),
+  });
+  return `/api/export/figure?${q.toString()}`;
+}
+$("expPngBtn")?.addEventListener("click", () => {
+  if (!hasRun()) { toast("Run a simulation first", true); return; }
+  const k = String((player.curFrame || 0) + 1).padStart(4, "0");
+  triggerDownload(figureExportUrl("png"), `pysedpack_frame_${k}.png`);
+});
+$("expSvgBtn")?.addEventListener("click", () => {
+  if (!hasRun()) { toast("Run a simulation first", true); return; }
+  const k = String((player.curFrame || 0) + 1).padStart(4, "0");
+  triggerDownload(figureExportUrl("svg"), `pysedpack_frame_${k}.svg`);
+});
+$("expCsvBtn")?.addEventListener("click", () => {
+  if (!hasRun()) { toast("Run a simulation first", true); return; }
+  triggerDownload("/api/export/csv", "pysedpack_timeseries.csv");
+});
+
 $("expCloseBtn")?.addEventListener("click", () => { $("exportModal").hidden = true; });
 $("expDoneBtn")?.addEventListener("click", () => { $("exportModal").hidden = true; });
 $("expRunNowBtn")?.addEventListener("click", () => startVideoExport());

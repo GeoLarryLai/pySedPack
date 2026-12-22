@@ -406,7 +406,13 @@ class AppState:
                     "stage": str(fr.get("stage", "settling")),
                     "active_tracks": list(fr.get("active_tracks", [str(fr.get("stage", "settling"))])),
                     "porosity": _clean_float_or_none(fr.get("porosity")),
+                    "permeability_md": _clean_float_or_none(fr.get("permeability_md")),
                     "stress_mpa": _clean_float(fr.get("stress_mpa", 0.0)),
+                    "stress_x_mpa": _clean_float(fr.get("stress_x_mpa", 0.0)),
+                    "stress_y_mpa": _clean_float(fr.get("stress_y_mpa", 0.0)),
+                    "stress_z_mpa": _clean_float(fr.get("stress_z_mpa", fr.get("stress_mpa", 0.0))),
+                    "accel_x_g": _clean_float(fr.get("accel_x_g", 0.0)),
+                    "accel_z_g": _clean_float(fr.get("accel_z_g", 0.0)),
                     "platen_z_mm": _clean_float(fr["platen_z_m"] * 1e3) if fr.get("platen_z_m") is not None else None,
                     "bed_height_mm": _clean_float_or_none(fr.get("bed_height_mm")),
                 }

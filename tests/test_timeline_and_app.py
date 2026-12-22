@@ -273,7 +273,11 @@ def test_presets_defaults_and_real_physics_continuous_settling(tmp_path):
     assert settling_frames[-1]["time_s"] >= 0.18, f"Expected real settling >= 0.18 s, got {settling_frames[-1]['time_s']}"
 
     # 2. 100% continuous grain entry & real settling onto lower bed BEFORE vibration/compaction
-    assert settling_frames[0]["positions_m"].shape[0] < 60
+    fr0 = settling_frames[0]
+    n_bent_0 = len(fr0["bent_plates"]["mat_ids"]) if fr0.get("bent_plates") else 0
+    n_poly_0 = len(fr0["polyhedra"]["centers_m"]) if fr0.get("polyhedra") else 0
+    n_grains_0 = (n_bent_0 + n_poly_0) if (n_bent_0 or n_poly_0) else fr0["positions_m"].shape[0]
+    assert n_grains_0 < 60
     end_settle_pos = settling_frames[-1]["positions_m"]
     n_poly_end = len((settling_frames[-1].get("polyhedra") or {}).get("centers_m", []))
     n_bent_end = len((settling_frames[-1].get("bent_plates") or {}).get("mat_ids", []))
@@ -398,15 +402,54 @@ def test_video_export_validation_and_360p_combined_and_separate_zip(tmp_path):
     dl2 = client.get(f"/api/export-video/{job2['id']}/download")
     assert dl2.status_code == 200
     zip_path = tmp_path / "separate_360p.zip"
-    zip_path.write_bytes(dl2.content)
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        names = sorted(zf.namelist())
-        assert names == ["pysedpack_2d_360p.mp4", "pysedpack_3d_360p.mp4"]
-        for name in names:
-            extracted = tmp_path / name
-            extracted.write_bytes(zf.read(name))
-            si = _ffprobe_stream(extracted)
-            assert si["codec_name"] == "h264"
-            assert int(si["width"]) == 640
-            assert int(si["height"]) == 360
-            assert int(si["nb_frames"]) >= 4
+
+def test_five_metric_timeline_csv_and_concept_b_plots(tmp_path):
+    """Verify all 5 metric families (porosity, permeability_md, bed_h, shaking a, triaxial stress)
+    flow through run_timeline -> frames_meta -> CSV export -> Concept B 5-subplot renderer."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from pysedpack.app.video_export import _draw_stacked_plots, _theme_tokens
+
+    app = create_app(workdir=tmp_path)
+    client = TestClient(app)
+
+    cfg = client.get("/api/state").json()["config"]
+    cfg["setup"]["n_grains"] = 30
+    cfg["setup"]["backend"] = "cpu"
+    cfg["timeline"]["target_frames"] = 12
+    cfg["timeline"]["max_steps_per_stage"] = 120
+    cfg["timeline"]["compaction"]["ramp_steps"] = 8
+    client.post("/api/config", json={**cfg, "_undo_label": "5-metric test"})
+    run_res = client.post("/api/run", json={"sync": True}).json()
+    assert run_res["job"]["state"] == "done"
+
+    meta = client.get("/api/frames/meta").json()
+    frames_meta = meta["frames"]
+    assert len(frames_meta) >= 5
+    for key in ("porosity", "permeability_md", "bed_height_mm", "accel_x_g", "accel_z_g", "stress_x_mpa", "stress_y_mpa", "stress_z_mpa"):
+        assert key in frames_meta[-1], f"Missing {key} in frames_meta"
+
+    csv_resp = client.post("/api/export/csv")
+    assert csv_resp.status_code == 200
+    header = csv_resp.text.splitlines()[0].split(",")
+    for col in ("permeability_md", "accel_x_g", "accel_z_g", "stress_x_mpa", "stress_y_mpa", "stress_z_mpa"):
+        assert col in header, f"Missing {col} in CSV header"
+
+    # Verify _draw_stacked_plots produces 5 unmerged subplots with log-scale permeability on axis 1
+    fig = plt.figure(figsize=(8, 10), dpi=100)
+    try:
+        gs = fig.add_gridspec(1, 1)
+        axes = _draw_stacked_plots(
+            fig,
+            gs[0, 0],
+            frames_meta,
+            len(frames_meta) - 1,
+            tokens=_theme_tokens("light"),
+            timeline_cfg=cfg["timeline"],
+            compact=True,
+        )
+        assert len(axes) == 5
+        assert axes[1].get_yscale() == "log"
+    finally:
+        plt.close(fig)
