@@ -71,17 +71,23 @@ This opens the app in your web browser (stop it with **Quit**, or Ctrl+C in the 
 
 Each example settles grains, lets them deposit, vibrates the packing and compacts it to 60 MPa. The 3D view, two virtual blue-epoxy slices and the monitoring curves (porosity, permeability, coordination number, stress and strain) are shown together.
 
-**Case 1 · Mature Quartz vs Case 2 · Mica Still.** Rigid quartz compared with a mix of quartz and platy mica settling in still water.
+**Case 1 · Mature Quartz.** Rigid subrounded quartz grains settling in still water, vibrating, and compacting to 60 MPa (high preserved porosity and permeability).
 
-[![Case 1 Mature Quartz vs Case 2 Mica Still](image/videos/pySedPack_case1_vs_case2.webp)](image/videos/pySedPack_case1_vs_case2.mp4)
+[![Case 1 · Mature Quartz](image/videos/pySedPack_case1_mature_quartz.webp)](image/videos/pySedPack_case1_mature_quartz.mp4)
 
-*Click it to [watch the 1080p video](image/videos/pySedPack_case1_vs_case2.mp4) (10 seconds).*
+*Click it to [watch the 1080p video](image/videos/pySedPack_case1_mature_quartz.mp4) (10 seconds).*
 
-**Case 2 · Mica Still vs Case 3 · Mica Flowing.** The same quartz–mica mix settling in still water and in a flowing current.
+**Case 2 · Mica Still.** 50% subangular quartz and 50% platy mica settling in still water, vibrating, and compacting to 60 MPa (ductile mica bending and flattening sharply reduce porosity and permeability).
 
-[![Case 2 Mica Still vs Case 3 Mica Flowing](image/videos/pySedPack_case2_vs_case3.webp)](image/videos/pySedPack_case2_vs_case3.mp4)
+[![Case 2 · Mica Still](image/videos/pySedPack_case2_mica_still.webp)](image/videos/pySedPack_case2_mica_still.mp4)
 
-*Click it to [watch the 1080p video](image/videos/pySedPack_case2_vs_case3.mp4) (10 seconds).*
+*Click it to [watch the 1080p video](image/videos/pySedPack_case2_mica_still.mp4) (10 seconds).*
+
+**Case 3 · Mica Flowing.** The same 50% quartz + 50% mica mixture settling in a flowing current with periodic horizontal boundaries before vibration and 60 MPa compaction (flow-induced sorting and imbrication/fabric alignment).
+
+[![Case 3 · Mica Flowing](image/videos/pySedPack_case3_mica_flowing.webp)](image/videos/pySedPack_case3_mica_flowing.mp4)
+
+*Click it to [watch the 1080p video](image/videos/pySedPack_case3_mica_flowing.mp4) (10 seconds).*
 
 ## Command line
 
