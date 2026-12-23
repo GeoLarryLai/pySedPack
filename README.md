@@ -1,6 +1,6 @@
 <p align="center"><img src="image/logo.png" alt="pySedPack" width="220"></p>
 <p align="center">
-<a href="https://github.com/GeoLarryLai/pySedPack/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-lightgrey" alt="License"></a>
+<a href="https://zenodo.org/"><img src="https://img.shields.io/badge/DOI-pending-blue" alt="DOI"></a> <a href="https://github.com/GeoLarryLai/pySedPack/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-lightgrey" alt="License"></a>
 <br>
 <a href="https://pypi.org/project/pysedpack/"><img src="https://img.shields.io/badge/python-3.10%2B-lightgrey" alt="Python versions"></a> <a href="https://pypi.org/project/pysedpack/"><img src="https://img.shields.io/pypi/v/pysedpack?color=orange" alt="PyPI version"></a> <a href="https://pepy.tech/projects/pysedpack"><img src="https://img.shields.io/pepy/dt/pysedpack?label=pypi%20downloads&color=orange" alt="PyPI downloads"></a> <a href="https://anaconda.org/conda-forge/pysedpack"><img src="https://img.shields.io/conda/vn/conda-forge/pysedpack?label=conda-forge&color=green" alt="conda-forge version"></a> <a href="https://anaconda.org/conda-forge/pysedpack"><img src="https://img.shields.io/conda/dn/conda-forge/pysedpack?label=conda%20downloads&color=green" alt="conda downloads"></a>
 </p>
