@@ -1,87 +1,89 @@
 <p align="center"><img src="image/logo.png" alt="pySedPack" width="220"></p>
+<p align="center">
+<a href="https://github.com/GeoLarryLai/pySedPack/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-lightgrey" alt="License"></a>
+<br>
+<a href="https://pypi.org/project/pysedpack/"><img src="https://img.shields.io/badge/python-3.10%2B-lightgrey" alt="Python versions"></a>
+</p>
 
 # pySedPack
 
-**pySedPack** is a Python package (import name `pysedpack`) that simulates how sediment settles and then compacts. It uses the Discrete Element Method (DEM) to model grain-scale deposition, burial and mechanical compaction. From the resulting packings it estimates porosity, Intergranular Volume (IGV) and permeability. A compiled Rust core does the heavy computation. The Python layer is a thin, NumPy-friendly interface.
-
-## Overview and Key Capabilities
-
-- **2D and 3D settling.** Grains fall and pack under gravity in two or three dimensions. Initial packings can be compared against the Random Close Packing (RCP) limit [16].
-- **One-way fluid coupling.** The fluid acts on the grains but the grains do not act back on the fluid. Single-grain drag follows the Ferguson–Church universal settling-velocity equation [7]. Hindered settling in concentrated suspensions follows the Di Felice voidage function [8].
-- **Multi-Sphere Clumps (MSC).** Non-spherical grains are built from rigidly joined overlapping spheres.
-- **Tier-B bonded ductile clusters (toggleable).** Bonded-particle clusters [6] represent ductile grains, for example mica that bends and soft lithic fragments that deform. Their effect on compaction follows the lithic-sand experiments of Pittman and Larese [12].
-- **CPU convex sphero-polyhedra (toggleable).** Angular grains are convex polyhedra with about 10% edge rounding. The Central Processing Unit (CPU) resolves their contacts with the Gilbert–Johnson–Keerthi (GJK) distance algorithm [17] and the Expanding Polytope Algorithm (EPA) for penetration depth [18].
-- **Contact mechanics.** Normal and tangential contact use Hertz [1] and Mindlin [2] theory inside the DEM framework of Cundall and Strack [3]. Elastic-plastic and adhesive contact behaviour follows Thornton and Ning [5]. The fluid–particle coupling formulation follows Tsuji et al. [4]. Fabric statistics follow Christoffersen et al. [9].
-- **Mechanical compaction up to about 50 MPa.** Vertical or oblique platens load the packing. Compaction curves are compared with IGV compaction curves for rigid-grain sandstones [10].
-- **Built-in Rust voxelizer with permeability estimates.** Packings are voxelized to a pore-space image. Permeability is then estimated with Kozeny–Carman [13], Berg [14] and Rumpf–Gupte [15] relations. Porosity–permeability dependence on texture is discussed in [11].
-- **Virtual blue-epoxy thin sections.** Synthetic thin-section images of the packing, with the pore space shown in blue.
-- **Streamable `.sedpack` snapshots** for long runs, and **`.vtp` export** (Visualization Toolkit PolyData, VTP) for 3D viewers.
-- **Graphics Processing Unit (GPU) acceleration is on by default** through `wgpu`, with compute kernels written in the WebGPU Shading Language (WGSL). If no suitable GPU is found, a **deterministic Rayon CPU fallback** is used instead.
-- **Optional Pore Network Modeling (PNM)** for permeability, through external packages (see Installation).
+**pySedPack** (`import pysedpack`) is a Rust-based Python package for simulating granular sediment deposition and compaction. It uses the Discrete Element Method (DEM) to settle grains in 2D or 3D, optionally with fluid drag or a flowing current, and then compacts the packing with a platen up to about 50 MPa. From the packing it cuts virtual blue-epoxy thin sections and estimates porosity, Intergranular Volume (IGV) and permeability. A local browser app runs the whole workflow, and a compiled Rust core does the heavy computation.
 
 ## Installation
+
+Requires Python 3.10 or newer (tested up to 3.14), on Windows, macOS (Intel and Apple Silicon) and Linux (x86_64 and aarch64).
+
+From [PyPI](https://pypi.org/project/pysedpack/):
 
 ```bash
 pip install pysedpack
 ```
 
-Install from a repository checkout:
+From this repo:
 
 ```bash
+git clone https://github.com/GeoLarryLai/pySedPack.git
+cd pySedPack
 pip install .
 ```
 
-**Core dependencies:** `numpy>=1.24`, `fastapi>=0.110`, `uvicorn>=0.27`, `python-multipart>=0.0.9`. pySedPack works on Python 3.10–3.14 on Windows, macOS (Intel and Apple Silicon) and Linux (x86_64 and aarch64). Prebuilt wheels are provided for each platform's Application Binary Interface (ABI).
+Installing from the repo builds the Rust core and needs a Rust toolchain.
 
-**Optional add-ons**, each installed on its own line:
-
-```bash
-pip install matplotlib      # 2D plots, compaction curves, virtual blue-epoxy thin sections
-pip install pyvista         # interactive 3D visualization
-pip install porespy          # pore-network extraction (Python >=3.11)
-pip install openpnm          # pore-network flow modeling (Python >=3.11)
-```
-
-## Quickstart (Python)
-
-```python
-import pysedpack as sp
-
-# 1. Settling: 3D, one-way fluid coupling (Ferguson-Church drag), multi-sphere clumps
-grains = [sp.GrainSpec(name="quartz", d50_um=250.0, sorting_phi=0.5, shape="clump")]
-box = sp.Container.box(width_mm=4.0, depth_mm=4.0, height_mm=8.0, lateral="fixed")
-sim = sp.Simulation(grains=grains, container=box, fluid=sp.FluidSpec(), n_grains=300, seed=42)
-run = sim.run(deposit=sp.DepositConfig(), n_steps=20000)
-print("porosity after settling:", run.bulk_porosity)
-
-# 2. Compaction: vertical platen up to 50 MPa effective stress
-run = sim.run(
-    deposit=sp.DepositConfig(),
-    compact=sp.CompactionSchedule(target_stress_mpa=50.0),
-    n_steps=20000,
-    snapshot_path="run.sedpack",
-)
-print("final porosity:", run.compaction_history[-1]["porosity"])
-
-# 3. Permeability from the voxelized pore space (Kozeny-Carman, Berg, Rumpf-Gupte)
-print(run.poroperm())
-```
-
-## Interactive app
+Optional add-ons, each installed on its own line:
 
 ```bash
-pysedpack-app  # opens the app in your browser
+pip install matplotlib       # 2D plots, compaction curves, virtual thin sections
+pip install pyvista          # interactive 3D visualization
+pip install porespy openpnm  # pore-network permeability (Python 3.11 or newer)
 ```
 
-The local browser app walks through five steps:
+## Key Features
 
-1. **Setup** — choose a preset (Mature Quartz, Mica Still, Mica Flowing) or open a JSON setup / `.sedpack` file, and set container and solver options.
-2. **Grains & Fluid** — edit grain populations, grading distribution (random, fining upward, coarsening upward, layered), and ambient fluid flow.
-3. **Simulate** — arrange Settling, Fluid Flow, Vibration, and Compaction tracks on an interactive multi-track timeline (supporting batch or continuous release) and run with live stage progress and Cancel.
-4. **Thin Section & Poro-Perm** — inspect virtual blue-epoxy thin sections, compaction curves, and permeability estimates (plus optional Pore Network Modeling), and export PNG, CSV, `.vtp`, or `.sedpack`.
-5. **Visual** — scrub smoothly forward and backward through simulation time in a 3D WebGL viewer with orbit/zoom/pan, synced 2D cross-section and monitoring curves, and 720p H.264 MP4 export.
+- **2D and 3D settling.** Grains fall and pack under gravity. Initial packings can be compared with the Random Close Packing (RCP) limit [16].
+- **One-way fluid coupling.** The fluid acts on the grains, but the grains do not act back on the fluid. Single-grain drag follows the Ferguson–Church settling-velocity equation [7], and hindered settling follows the Di Felice voidage function [8].
+- **Grain shapes.** Non-spherical grains can be built as Multi-Sphere Clumps (MSC). Angular grains can be convex polyhedra with rounded edges, whose contacts are solved with the Gilbert–Johnson–Keerthi (GJK) algorithm [17] and the Expanding Polytope Algorithm (EPA) [18].
+- **Ductile grains.** Bonded-particle clusters [6] represent grains that bend or deform, such as mica and soft lithic fragments [12].
+- **Contact mechanics.** Normal and tangential contacts use Hertz [1] and Mindlin [2] theory in the DEM framework of Cundall and Strack [3]. Elastic-plastic and adhesive contacts follow Thornton and Ning [5], and fluid–particle coupling follows Tsuji et al. [4].
+- **Mechanical compaction to about 50 MPa.** Vertical or oblique platens load the packing. Compaction curves can be compared with IGV curves for rigid-grain sandstones [10]. Fabric statistics follow Christoffersen et al. [9].
+- **Virtual thin sections and permeability.** Virtual blue-epoxy thin sections show the packing with the pore space in blue. The packing is voxelized, and permeability is estimated with the Kozeny–Carman [13], Berg [14] and Rumpf–Gupte [15] relations; texture effects on porosity and permeability are discussed in [11]. Optional Pore Network Modeling (PNM) is available through PoreSpy and OpenPNM.
+- **Graphics Processing Unit (GPU) acceleration** through `wgpu`, with a deterministic Central Processing Unit (CPU) fallback when no suitable GPU is found.
+- **Files.** A whole simulation is saved as one `.sedpack` project file (parameters and results). Packings can also be exported as `.vtp` (Visualization Toolkit PolyData) for 3D viewers.
 
-## Command-Line Interface (CLI) Quickstart
+## The app
+
+```bash
+pysedpack-app
+```
+
+This opens the app in your web browser (stop it with **Quit**, or Ctrl+C in the terminal). It runs locally, and your files stay on this computer. The left rail shows five steps:
+
+1. **Setup** — start a new simulation, or open a saved `.sedpack` project or `.json` parameter file.
+2. **Grains & Fluid** — choose a preset (Mature Quartz, Mica Still, Mica Flowing), then edit the grain populations, grading and fluid flow.
+3. **Simulate** — arrange Settling, Fluid Flow, Vibration and Compaction on a multi-track timeline and run, with live progress and Cancel.
+4. **Thin Section & Poro-Perm** — inspect virtual blue-epoxy thin sections, compaction curves and permeability estimates, and export PNG, CSV, `.vtp` or `.sedpack`.
+5. **Visual** — play or rewind the simulation in 3D, orbit the view, move a slice plane with its synced 2D preview, and export an MP4.
+
+[![Demo: the pySedPack app from setup to 3D playback and export](image/videos/pySedPack_app_demo.webp)](image/videos/pySedPack_app_demo.mp4)
+
+*Click it to [watch the 1080p video](image/videos/pySedPack_app_demo.mp4) (about 44 seconds): setup and presets, grains and fluid, the simulation timeline, thin section and poro-perm, then 3D playback with rewind, orbit, a live slice plane and export.*
+
+## Examples
+
+Each example settles grains, lets them deposit, vibrates the packing and compacts it to 60 MPa. The 3D view, two virtual blue-epoxy slices and the monitoring curves (porosity, permeability, coordination number, stress and strain) are shown together.
+
+**Case 1 · Mature Quartz vs Case 2 · Mica Still.** Rigid quartz compared with a mix of quartz and platy mica settling in still water.
+
+[![Case 1 Mature Quartz vs Case 2 Mica Still](image/videos/pySedPack_case1_vs_case2.webp)](image/videos/pySedPack_case1_vs_case2.mp4)
+
+*Click it to [watch the 1080p video](image/videos/pySedPack_case1_vs_case2.mp4) (10 seconds).*
+
+**Case 2 · Mica Still vs Case 3 · Mica Flowing.** The same quartz–mica mix settling in still water and in a flowing current.
+
+[![Case 2 Mica Still vs Case 3 Mica Flowing](image/videos/pySedPack_case2_vs_case3.webp)](image/videos/pySedPack_case2_vs_case3.mp4)
+
+*Click it to [watch the 1080p video](image/videos/pySedPack_case2_vs_case3.mp4) (10 seconds).*
+
+## Command line
 
 ```bash
 pysedpack info                                                  # version, GPU/CPU backend, platform
@@ -92,11 +94,13 @@ pysedpack thin-section --input run.sedpack --output thin.png     # virtual blue-
 pysedpack export-vtp --input run.sedpack --output run.vtp        # export for 3D viewers
 ```
 
-## Example Notebooks
+## Example notebooks
 
-- `notebooks/01_settling_and_packing.ipynb`
-- `notebooks/02_compaction_and_ductile_deformation.ipynb`
-- `notebooks/03_thin_section_and_poroperm.ipynb`
+| Notebook | What it shows |
+|---|---|
+| [`01_settling_and_packing.ipynb`](notebooks/01_settling_and_packing.ipynb) | 2D sandbox deposition and 3D settling through water; bed porosity and coordination number. |
+| [`02_compaction_and_ductile_deformation.ipynb`](notebooks/02_compaction_and_ductile_deformation.ipynb) | Compaction to 50 MPa; rigid quartz compared with ductile lithic grains. |
+| [`03_thin_section_and_poroperm.ipynb`](notebooks/03_thin_section_and_poroperm.ipynb) | Virtual blue-epoxy thin sections, voxelized pore space, and permeability estimates. |
 
 ## References
 
@@ -121,4 +125,4 @@ pysedpack export-vtp --input run.sedpack --output run.vtp        # export for 3D
 
 ## License
 
-pySedPack is released under the GNU Affero General Public License, version 3 or later (`AGPL-3.0-or-later`).
+Code: **AGPL-3.0-or-later**. You are free to use, modify, and share it; anyone distributing modified code or running a modified version as a network service must share its source under the same license.

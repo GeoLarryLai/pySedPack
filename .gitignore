@@ -21,3 +21,8 @@ build/
 
 # OS
 .DS_Store
+
+# README & app assets kept in git
+!image/videos/*.mp4
+!image/logo.png
+!python/pysedpack/app/static/author_avatar.png
