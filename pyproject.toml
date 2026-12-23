@@ -6,14 +6,34 @@ build-backend = "maturin"
 name = "pysedpack"
 version = "0.1.0"
 description = "Sediment granular deposition, compaction, and poroperm simulation"
+readme = "README-pypi.md"
 license = { text = "AGPL-3.0-or-later" }
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
+authors = [{ name = "Larry Syu-Heng Lai" }]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Rust",
+    "Intended Audience :: Science/Research",
+    "Topic :: Scientific/Engineering",
+    "Development Status :: 3 - Alpha",
+]
 dependencies = [
     "numpy>=1.24",
     "fastapi>=0.110",
     "uvicorn>=0.27",
     "python-multipart>=0.0.9",
 ]
+
+[project.urls]
+Homepage = "https://github.com/GeoLarryLai/pySedPack"
+Repository = "https://github.com/GeoLarryLai/pySedPack"
+Issues = "https://github.com/GeoLarryLai/pySedPack/issues"
 
 [project.scripts]
 pysedpack = "pysedpack.cli:main"
@@ -24,3 +44,10 @@ manifest-path = "crates/pysedpack-py/Cargo.toml"
 module-name = "pysedpack._core"
 python-source = "python"
 features = ["pyo3/extension-module"]
+# never package stray locally built extension modules (the Rust one is built by maturin per platform)
+exclude = ["python/pysedpack/*.so", "python/pysedpack/*.pyd", "python/pysedpack/**/__pycache__/**"]
+
+# no build-tool SBOMs in the wheel: maturin's Rust SBOM records the local build folder path
+[tool.maturin.sbom]
+rust = false
+auditwheel = false

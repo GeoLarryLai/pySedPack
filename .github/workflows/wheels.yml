@@ -85,6 +85,16 @@ jobs:
         with:
           python-version: "3.12"
 
+      # keep CI build folder and toolchain paths out of the compiled extension
+      - name: Set path remapping
+        shell: bash
+        run: |
+          flags="--remap-path-prefix=$GITHUB_WORKSPACE=/build --remap-path-prefix=$HOME=/buildhome --remap-path-prefix=/usr/local/cargo=/cargo"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            flags="$flags --remap-path-prefix=C:\Users\runneradmin=/buildhome"
+          fi
+          echo "RUSTFLAGS=$flags" >> "$GITHUB_ENV"
+
       - name: Build wheel
         uses: PyO3/maturin-action@v1
         with:
@@ -100,19 +110,19 @@ jobs:
           path: dist/*.whl
           if-no-files-found: error
 
-  # sdist is useful for source installs; uncomment if desired.
-  # sdist:
-  #   runs-on: ubuntu-latest
-  #   steps:
-  #     - uses: actions/checkout@v4
-  #     - uses: PyO3/maturin-action@v1
-  #       with:
-  #         command: sdist
-  #         args: --out dist
-  #     - uses: actions/upload-artifact@v4
-  #       with:
-  #         name: sdist
-  #         path: dist/*.tar.gz
+  sdist:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
 
   # Publishing is intentionally DISABLED. Remove `if: false`, configure
   # PyPI trusted publishing (or a token secret), and review before enabling.
