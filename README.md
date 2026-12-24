@@ -65,7 +65,7 @@ This opens the app in your web browser (stop it with **Quit**, or Ctrl+C in the 
 
 [![Demo: the pySedPack app from setup to 3D playback and export](image/videos/pySedPack_app_demo.webp)](image/videos/pySedPack_app_demo.mp4)
 
-*Click it to [watch the 1080p video](image/videos/pySedPack_app_demo.mp4) (about 44 seconds): setup and presets, grains and fluid, the simulation timeline, thin section and poro-perm, then 3D playback with rewind, orbit, a live slice plane and export.*
+*Click it to [watch the 1080p video](image/videos/pySedPack_app_demo.mp4) (about 51 seconds): setup and presets, grains and fluid, the simulation timeline, thin section and poro-perm, then 3D playback with rewind, orbit, a live slice plane and export.*
 
 ## Examples
 
@@ -75,19 +75,19 @@ Each example settles grains, lets them deposit, vibrates the packing and compact
 
 [![Case 1 · Mature Quartz](image/videos/pySedPack_case1_mature_quartz.webp)](image/videos/pySedPack_case1_mature_quartz.mp4)
 
-*Click it to [watch the 1080p video](image/videos/pySedPack_case1_mature_quartz.mp4) (10 seconds).*
+*Click it to [watch the 1080p video](image/videos/pySedPack_case1_mature_quartz.mp4) (12 seconds).*
 
 **Case 2 · Mica Still.** 40% subangular quartz and 60% platy mica settling in still water, vibrating, and compacting to 60 MPa (ductile mica bending and flattening sharply reduce porosity and permeability).
 
 [![Case 2 · Mica Still](image/videos/pySedPack_case2_mica_still.webp)](image/videos/pySedPack_case2_mica_still.mp4)
 
-*Click it to [watch the 1080p video](image/videos/pySedPack_case2_mica_still.mp4) (10 seconds).*
+*Click it to [watch the 1080p video](image/videos/pySedPack_case2_mica_still.mp4) (12 seconds).*
 
 **Case 3 · Mica Flowing.** The same 40% quartz + 60% mica mixture settling in a flowing current with periodic horizontal boundaries before vibration and 60 MPa compaction (flow-induced sorting and imbrication/fabric alignment).
 
 [![Case 3 · Mica Flowing](image/videos/pySedPack_case3_mica_flowing.webp)](image/videos/pySedPack_case3_mica_flowing.mp4)
 
-*Click it to [watch the 1080p video](image/videos/pySedPack_case3_mica_flowing.mp4) (10 seconds).*
+*Click it to [watch the 1080p video](image/videos/pySedPack_case3_mica_flowing.mp4) (12 seconds).*
 
 ## Command line
 

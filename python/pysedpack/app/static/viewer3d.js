@@ -492,9 +492,14 @@ export class VisualPlayer {
     this.shakeGroup.add(this.loadArrows);
 
     // 4. Slice plane indicator
-    const sGeo = new THREE.PlaneGeometry(W, H);
-    const sMat = new THREE.MeshBasicMaterial({ color: 0x2b7bba, transparent: true, opacity: 0.16, side: THREE.DoubleSide, depthWrite: false });
+    const sGeo = new THREE.PlaneGeometry(1, 1);
+    const sMat = new THREE.MeshBasicMaterial({ color: 0x2b7bba, transparent: true, opacity: 0.24, side: THREE.DoubleSide, depthWrite: false, depthTest: false });
     this.slicePlaneMesh = new THREE.Mesh(sGeo, sMat);
+    this.slicePlaneMesh.renderOrder = 30;
+    // Draw the outline on top of grains/platen so the plane stays visible inside the sediment bed.
+    const sBorder = new THREE.LineSegments(new THREE.EdgesGeometry(sGeo), new THREE.LineBasicMaterial({ color: 0x1d6fb8, depthTest: false, transparent: true }));
+    sBorder.renderOrder = 31;
+    this.slicePlaneMesh.add(sBorder);
     this.slicePlaneMesh.visible = this.opts.showSlice;
     this.shakeGroup.add(this.slicePlaneMesh);
     this._updateSlicePlaneTransform();
@@ -520,16 +525,44 @@ export class VisualPlayer {
     const D = c.depth_mm || 2.4;
     const H = c.height_mm || 5.0;
     const f = this.opts.sliceFrac;
-    this.slicePlaneMesh.rotation.set(0, 0, 0);
+    const m = this.slicePlaneMesh;
     if (this.opts.sliceAxis === "y") {
-      this.slicePlaneMesh.position.set(0, H / 2, (0.5 - f) * D);
+      m.scale.set(W, H, 1);
+      m.rotation.set(0, 0, 0);
+      m.position.set(0, H / 2, (0.5 - f) * D);
     } else if (this.opts.sliceAxis === "x") {
-      this.slicePlaneMesh.rotation.y = Math.PI / 2;
-      this.slicePlaneMesh.position.set((f - 0.5) * W, H / 2, 0);
+      m.scale.set(D, H, 1);
+      m.rotation.set(0, Math.PI / 2, 0);
+      m.position.set((f - 0.5) * W, H / 2, 0);
     } else {
-      this.slicePlaneMesh.rotation.x = Math.PI / 2;
-      this.slicePlaneMesh.position.set(0, f * H, 0);
+      m.scale.set(W, D, 1);
+      m.rotation.set(Math.PI / 2, 0, 0);
+      m.position.set(0, this._zSlicePos(), 0);
     }
+  }
+
+  // Top of the sediment bed at frame fi (mm); falls back to the final compacted bed height.
+  _bedTopHeight(fi = this.curFrame) {
+    const H = this.meta?.container?.height_mm || 5.0;
+    const frames = this.meta?.frames || [];
+    let bed = NaN;
+    const v = frames[fi]?.bed_height_mm;
+    if (v != null && Number.isFinite(v) && v > 0) bed = v;
+    if (!Number.isFinite(bed)) {
+      for (let i = frames.length - 1; i >= 0; i--) {
+        const b = frames[i].bed_height_mm;
+        if (b != null && Number.isFinite(b) && b > 0) { bed = b; break; }
+      }
+    }
+    if (!Number.isFinite(bed)) bed = 0.3 * H;
+    return Math.min(Math.max(bed, 0.3), H);
+  }
+
+  // Z-axis slice position (mm): the 0..1 slider sweeps inside the sediment bed.
+  _zSlicePos(fi = this.curFrame) {
+    const bedH = this._bedTopHeight(fi);
+    const f = Math.min(Math.max(this.opts.sliceFrac, 0), 1);
+    return 0.08 * bedH + f * 0.88 * bedH;
   }
 
   // Narrow columns (Concept B 3-column / 2-column layouts) shrink the horizontal FOV,
@@ -792,6 +825,7 @@ export class VisualPlayer {
     this.dom.pbReadout.textContent = `${mf.time_s.toFixed(3)} s`;
     this.dom.slider.value = String(fi);
 
+    if (this.opts.sliceAxis === "z") this._updateSlicePlaneTransform();
     if (this._wantsMiniSlice() || this.opts.viewMode === "2d") this._draw2DSlice(fi);
     if (this._wantsMiniCurves()) this._drawCurves(fi);
   }
@@ -847,11 +881,18 @@ export class VisualPlayer {
   _draw2DSlice(fi) {
     if (!this.meta || !this.frameData) return;
     if (this._wantsMiniSlice()) {
-      const vAxis = this.opts.sliceAxis === "x" ? "x" : "y";
-      this._drawSliceCanvas(fi, this.dom.miniSlice, vAxis, null);
-      this._drawSliceCanvas(fi, this.dom.miniHoriz, "z", this._horizSliceZ());
+      if (this.opts.sliceAxis === "z") {
+        // Z slider drives the horizontal slice; the vertical panel stays at the mid Y plane.
+        const D = this.meta.container.depth_mm || 2.4;
+        this._drawSliceCanvas(fi, this.dom.miniSlice, "y", 0.5 * D);
+        this._drawSliceCanvas(fi, this.dom.miniHoriz, "z", this._zSlicePos(fi));
+      } else {
+        const vAxis = this.opts.sliceAxis === "x" ? "x" : "y";
+        this._drawSliceCanvas(fi, this.dom.miniSlice, vAxis, null);
+        this._drawSliceCanvas(fi, this.dom.miniHoriz, "z", this._horizSliceZ());
+      }
     }
-    if (this.opts.viewMode === "2d") this._drawSliceCanvas(fi, this.dom.canvas2dFull, this.opts.sliceAxis, null);
+    if (this.opts.viewMode === "2d") this._drawSliceCanvas(fi, this.dom.canvas2dFull, this.opts.sliceAxis, this.opts.sliceAxis === "z" ? this._zSlicePos(fi) : null);
   }
 
   _drawSliceCanvas(fi, cv, ax, fixedPos) {
@@ -872,7 +913,8 @@ export class VisualPlayer {
     if (cv === this.dom.miniSlice) {
       if (this.dom.miniSliceTitle) this.dom.miniSliceTitle.textContent = "Vertical";
       if (this.dom.miniSliceLabel) {
-        this.dom.miniSliceLabel.textContent = `${ax.toUpperCase()} = ${Math.round(this.opts.sliceFrac * 100)}%${phiTxt}`;
+        const midY = fixedPos != null && this.opts.sliceAxis === "z";
+        this.dom.miniSliceLabel.textContent = `${ax.toUpperCase()} = ${midY ? "50" : Math.round(this.opts.sliceFrac * 100)}%${phiTxt}`;
       }
     }
     if (cv === this.dom.miniHoriz && this.dom.miniHorizLabel) {
