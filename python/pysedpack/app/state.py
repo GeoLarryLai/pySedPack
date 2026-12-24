@@ -363,6 +363,15 @@ class AppState:
         payload[:, :, 5] = 1.0  # default identity quaternion w=1
         meta_frames: list[dict[str, Any]] = []
 
+        # Compute final polyhedra slot offset so partial continuous-release frames
+        # map their spheres to [0 : n_sph_fi] and polyhedra to [poly_start : poly_start + n_pg_fi].
+        n_poly = (
+            len(run.polyhedra["centers_m"])
+            if run.polyhedra is not None and len(run.polyhedra.get("centers_m", [])) > 0
+            else 0
+        )
+        poly_start = max(0, n_particles - n_poly)
+
         # Hide bent-plate skeleton spheres from InstancedMesh (rendered as continuous bent plates instead)
         bent_sphere_ids: set[int] = set()
         for fr in frames:
@@ -377,27 +386,63 @@ class AppState:
             vel_m = np.asarray(fr.get("velocities_m_s", np.zeros_like(pos_m)), dtype=np.float32).reshape(-1, 3)
             act = np.asarray(fr.get("active", np.ones(pos_m.shape[0], dtype=np.uint8)), dtype=np.float32)
             quats = fr.get("quats")
+            q_arr = np.asarray(quats, dtype=np.float32).reshape(-1, 4) if quats is not None else None
             k = min(pos_m.shape[0], n_particles)
             if k > 0:
                 pos_mm = pos_m[:k] * np.float32(1e3)
                 if is_2d:
                     # Map 2D (x, vertical=y, locked=z) -> 3D viewer (x, depth=z, vertical=y)
-                    payload[fi, :k, 0] = pos_mm[:, 0]
-                    payload[fi, :k, 1] = pos_mm[:, 2]
-                    payload[fi, :k, 2] = pos_mm[:, 1]
+                    pos_view = np.empty_like(pos_mm)
+                    pos_view[:, 0] = pos_mm[:, 0]
+                    pos_view[:, 1] = pos_mm[:, 2]
+                    pos_view[:, 2] = pos_mm[:, 1]
                 else:
-                    payload[fi, :k, 0:3] = pos_mm
+                    pos_view = pos_mm
                 speed = np.linalg.norm(vel_m[:k], axis=1)
-                payload[fi, :k, 3] = speed
-                payload[fi, :k, 4] = (act[:k] > 0).astype(np.float32)
-                if bent_sphere_arr is not None:
-                    valid_bs = bent_sphere_arr[bent_sphere_arr < k]
-                    if valid_bs.size > 0:
-                        payload[fi, valid_bs, 4] = 0.0
-                if quats is not None:
-                    q_arr = np.asarray(quats, dtype=np.float32).reshape(-1, 4)
-                    kq = min(k, q_arr.shape[0])
-                    payload[fi, :kq, 5:9] = q_arr[:kq]
+                act_f = (act[:k] > 0).astype(np.float32)
+
+                if n_poly > 0:
+                    pg_fi = fr.get("polyhedra")
+                    if pg_fi is not None and "centers_m" in pg_fi:
+                        n_pg_fi = min(len(pg_fi["centers_m"]), n_poly, k)
+                        n_sph_fi = k - n_pg_fi
+                    elif k == n_particles:
+                        n_sph_fi = poly_start
+                        n_pg_fi = n_poly
+                    else:
+                        n_sph_fi = min(k, poly_start)
+                        n_pg_fi = max(0, k - n_sph_fi)
+                else:
+                    n_sph_fi = k
+                    n_pg_fi = 0
+
+                n_sph_dst = min(n_sph_fi, poly_start)
+                if n_sph_dst > 0:
+                    payload[fi, :n_sph_dst, 0:3] = pos_view[:n_sph_dst]
+                    payload[fi, :n_sph_dst, 3] = speed[:n_sph_dst]
+                    payload[fi, :n_sph_dst, 4] = act_f[:n_sph_dst]
+                    if q_arr is not None:
+                        kq_s = min(n_sph_dst, q_arr.shape[0])
+                        if kq_s > 0:
+                            payload[fi, :kq_s, 5:9] = q_arr[:kq_s]
+                    if bent_sphere_arr is not None:
+                        valid_bs = bent_sphere_arr[bent_sphere_arr < n_sph_dst]
+                        if valid_bs.size > 0:
+                            payload[fi, valid_bs, 4] = 0.0
+
+                n_pg_dst = min(n_pg_fi, n_particles - poly_start)
+                if n_pg_dst > 0:
+                    p0 = poly_start
+                    p1 = poly_start + n_pg_dst
+                    s0 = n_sph_fi
+                    s1 = n_sph_fi + n_pg_dst
+                    payload[fi, p0:p1, 0:3] = pos_view[s0:s1]
+                    payload[fi, p0:p1, 3] = speed[s0:s1]
+                    payload[fi, p0:p1, 4] = act_f[s0:s1]
+                    if q_arr is not None and s0 < q_arr.shape[0]:
+                        kq_p = min(n_pg_dst, q_arr.shape[0] - s0)
+                        if kq_p > 0:
+                            payload[fi, p0:p0 + kq_p, 5:9] = q_arr[s0:s0 + kq_p]
 
             meta_frames.append(
                 {

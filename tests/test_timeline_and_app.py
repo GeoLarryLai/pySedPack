@@ -453,3 +453,92 @@ def test_five_metric_timeline_csv_and_concept_b_plots(tmp_path):
         assert axes[1].get_yscale() == "log"
     finally:
         plt.close(fig)
+
+
+def test_pack_binary_frames_continuous_release_polyhedra_alignment():
+    """Early continuous-release frames with fewer spheres+polyhedra than final N must
+    still pack polyhedra into [poly_start : poly_start + n_pg_fi] without being
+    masked by bent-plate sphere IDs."""
+    import struct
+    from types import SimpleNamespace
+    from pysedpack.app.state import AppState
+    from pysedpack.specs import Container
+
+    # Final frame: 6 bent-plate spheres (0..5) + 3 quartz polyhedra (6..8) -> N=9, poly_start=6
+    verts_unit = np.array(
+        [[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]], dtype=np.float64
+    ) * 1e-4
+
+    def _make_pg(n_pg):
+        centers = np.array([[0.001 * (j + 1), 0.001, 0.002 + 0.0005 * j] for j in range(n_pg)], dtype=np.float64)
+        verts = np.vstack([verts_unit + centers[j] for j in range(n_pg)])
+        offs = np.arange(0, 4 * (n_pg + 1), 4, dtype=np.int64)
+        return {
+            "centers_m": centers,
+            "vertices_m": verts,
+            "offsets": offs,
+            "mat_ids": np.zeros(n_pg, dtype=np.int32),
+            "habits": ["subangular"] * n_pg,
+            "rounding_m": np.zeros(n_pg, dtype=np.float64),
+            "quats": np.tile(np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float64), (n_pg, 1)),
+        }
+
+    # Frame 0: 2 spheres + 1 polyhedron (k=3); Frame 1: 6 spheres + 3 polyhedra (k=9)
+    pg0 = _make_pg(1)
+    pg1 = _make_pg(3)
+    f0 = {
+        "step": 0,
+        "time_s": 0.01,
+        "stage": "settling",
+        "positions_m": np.vstack([np.zeros((2, 3)), pg0["centers_m"]]),
+        "velocities_m_s": np.zeros((3, 3)),
+        "radii_m": np.full(3, 1e-4),
+        "mat_ids": np.array([1, 1, 0], dtype=np.uint16),
+        "active": np.ones(3, dtype=np.uint8),
+        "quats": np.array([[1, 0, 0, 0], [1, 0, 0, 0], [0.5, 0.5, 0.5, 0.5]], dtype=np.float32),
+        "polyhedra": pg0,
+        "bent_plates": {"sphere_ids": [0, 1], "mat_ids": [1], "vertices_m": np.zeros((1, 36, 3))},
+    }
+    f1 = {
+        "step": 10,
+        "time_s": 0.10,
+        "stage": "settling",
+        "positions_m": np.vstack([np.zeros((6, 3)), pg1["centers_m"]]),
+        "velocities_m_s": np.zeros((9, 3)),
+        "radii_m": np.full(9, 1e-4),
+        "mat_ids": np.array([1, 1, 1, 1, 1, 1, 0, 0, 0], dtype=np.uint16),
+        "active": np.ones(9, dtype=np.uint8),
+        "quats": np.tile(np.array([[1, 0, 0, 0]], dtype=np.float32), (9, 1)),
+        "polyhedra": pg1,
+        "bent_plates": {"sphere_ids": [0, 1, 2, 3, 4, 5], "mat_ids": [1, 1, 1], "vertices_m": np.zeros((3, 36, 3))},
+    }
+
+    fake_run = SimpleNamespace(
+        frames=[f0, f1],
+        polyhedra=pg1,
+        container=Container(shape="box", width_mm=3.0, depth_mm=3.0, height_mm=5.0, lateral="fixed", mode="3d"),
+        grain_names=("quartz", "mica"),
+        deformation_metrics={},
+    )
+    st = AppState()
+    st.load_preset("mica_flowing")
+    st._pack_binary_frames(fake_run)
+
+    assert st.frames_meta is not None and st.frames_bin is not None
+    assert st.frames_meta["poly_meshes"]["poly_start"] == 6
+    magic, ver, n_part, n_fr, stride = struct.unpack_from("<4sIIII", st.frames_bin, 0)
+    assert (magic, ver, n_part, n_fr, stride) == (b"SEDP", 2, 9, 2, 9)
+    mat_pad = (4 - ((2 * n_part) % 4)) % 4
+    off = 20 + 4 * n_part + 2 * n_part + mat_pad
+    payload = np.frombuffer(st.frames_bin, dtype="<f4", offset=off).reshape(n_fr, n_part, stride)
+
+    # Frame 0: bent spheres 0..5 inactive; polyhedron 0 at slot 6 ACTIVE with exact pos & quat; slots 7..8 inactive
+    assert np.all(payload[0, :6, 4] == 0.0)
+    assert payload[0, 6, 4] == 1.0
+    assert np.allclose(payload[0, 6, 0:3], pg0["centers_m"][0] * 1e3, atol=1e-5)
+    assert np.allclose(payload[0, 6, 5:9], [0.5, 0.5, 0.5, 0.5], atol=1e-5)
+    assert np.all(payload[0, 7:9, 4] == 0.0)
+
+    # Frame 1: all 3 polyhedra at slots 6..8 ACTIVE
+    assert np.all(payload[1, :6, 4] == 0.0)
+    assert np.all(payload[1, 6:9, 4] == 1.0)
